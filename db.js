@@ -34,11 +34,20 @@ export function openDb(path = `${import.meta.dir}/data/assets.sqlite`) {
 function getMeta(db) {
   const rows = db.query("SELECT key, value FROM app_meta").all();
   const map = Object.fromEntries(rows.map(r => [r.key, r.value]));
+  const parsedMin = Number(map.autoSyncMinutes);
   return {
     dataMode: map.dataMode || "fake",
     asOf: map.asOf || AS_OF,
-    syncedAt: map.syncedAt || null
+    syncedAt: map.syncedAt || null,
+    autoSyncMinutes: Number.isFinite(parsedMin) && [0, 1, 5, 15, 30].includes(parsedMin) ? parsedMin : 5
   };
+}
+
+export function setAutoSyncMinutes(db, minutes) {
+  const n = Number(minutes);
+  if (![0, 1, 5, 15, 30].includes(n)) throw new Error("자동 동기화 주기는 0, 1, 5, 15, 30분 중 선택하세요.");
+  setMeta(db, { autoSyncMinutes: String(n) });
+  return { autoSyncMinutes: n };
 }
 
 function setMeta(db, entries) {
@@ -158,7 +167,8 @@ export function state(db) {
     return {...h,faceValue:i.faceValue,couponRate:i.couponRate,maturityDate:i.maturityDate,nextCouponDate:schedule[0]?.date,schedule};
   });
   const latestFxRows = fxRates.filter(f=>f.date===asOf);
-  return {asOf,dataMode:meta.dataMode,syncedAt:meta.syncedAt,accounts,instruments,trades,dividends,holdings,summary,trend,bonds,fxRates:latestFxRows.length?latestFxRows:[{currency:"USD",date:asOf,rate:1430}]};
+  const connectedBrokers = db.query("SELECT count(*) n FROM broker_connections WHERE status='connected'").get()?.n || 0;
+  return {asOf,dataMode:meta.dataMode,syncedAt:meta.syncedAt,autoSyncMinutes:meta.autoSyncMinutes,connectedBrokers,accounts,instruments,trades,dividends,holdings,summary,trend,bonds,fxRates:latestFxRows.length?latestFxRows:[{currency:"USD",date:asOf,rate:1430}]};
 }
 
 const FIELD_LABELS = { accountId: "계좌", instrumentId: "종목", quantity: "수량", price: "단가", fee: "수수료", fxRate: "환율", gross: "세전 금액", tax: "세금" };

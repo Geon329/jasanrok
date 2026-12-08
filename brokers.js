@@ -312,7 +312,7 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
     return { environment, creds };
   }
 
-  return {
+  const serviceApi = {
     list() {
       return { brokers: BROKERS.map(b => ({ ...b, connection: connection(rowOf(b.id)) })), environments: ENVIRONMENTS };
     },
@@ -516,6 +516,26 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
           throw new Error(message);
         }
       });
+    },
+    async syncAll() {
+      const rows = db.query("SELECT broker FROM broker_connections WHERE status='connected'").all();
+      if (!rows.length) throw new Error("연결된 증권사가 없습니다. 설정에서 먼저 증권사를 연결하세요.");
+      const results = [];
+      let totalSynced = 0;
+      for (const r of rows) {
+        const name = byId[r.broker]?.name || r.broker;
+        try {
+          const res = await serviceApi.sync(r.broker);
+          totalSynced += res.sync.syncedCount;
+          results.push({ broker: r.broker, name, ok: true, syncedCount: res.sync.syncedCount, totalValueKrw: res.sync.totalValueKrw });
+        } catch (e) {
+          results.push({ broker: r.broker, name, ok: false, error: e.message });
+        }
+      }
+      const okCount = results.filter(r => r.ok).length;
+      if (!okCount) throw new Error(results.map(r => `${r.name}: ${r.error}`).join(" / "));
+      return { ok: true, syncedAt: stamp(), okCount, totalBrokers: rows.length, totalSynced, results };
     }
   };
+  return serviceApi;
 }

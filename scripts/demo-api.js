@@ -66,7 +66,7 @@ function computeState() {
   });
 
   return {
-    asOf, dataMode: "fake", syncedAt: null, accounts, instruments, trades, dividends, holdings, summary, trend, bonds,
+    asOf, dataMode: "fake", syncedAt: null, autoSyncMinutes: 0, connectedBrokers: 0, accounts, instruments, trades, dividends, holdings, summary, trend, bonds,
     fxRates: [{ currency: "USD", date: asOf, rate: fxUsd[lastIdx] }]
   };
 }

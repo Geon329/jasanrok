@@ -22,6 +22,7 @@ const paths = {
   bonds: '<rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 7h6M9 11h6M9 15h2"/>',
   import: '<path d="M12 3v12m-4-4 4 4 4-4M4 15v5h16v-5"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
+  refresh: '<path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/>',
   close: '<path d="m6 6 12 12M6 18 18 6"/>',
   sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2m-7.07-17.07 1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2m-17.07 7.07 1.41-1.41m11.32-11.32 1.41-1.41"/>',
   moon: '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>',
@@ -92,9 +93,67 @@ if (mobileTabbar) {
 /* State */
 let settings = null, settingsError = "", settingsSeq = 0;
 const checkResults = {};
-let data, loading = false, route = "dashboard", lastRenderedRoute = "", range = "6M", trendMobileMetric = "value", allocationMode = "broker", holdingsSort = "default", dividendMode = "net", dividendYear = "2026", mobileFiltersOpen = false, preview = null, csvText = "";
+let data, loading = false, syncingAll = false, autoSyncTimer = null, initialAutoSynced = false, route = "dashboard", lastRenderedRoute = "", range = "6M", trendMobileMetric = "value", allocationMode = "broker", holdingsSort = "default", dividendMode = "net", dividendYear = "2026", mobileFiltersOpen = false, preview = null, csvText = "";
 const filters = { broker: "", account: "", instrument: "", side: "", from: "", to: "" };
 const content = $("#content"), editor = $("#editor");
+const shortTime = value => {
+  if (!value) return "";
+  const d = new Date(value), p = n => String(n).padStart(2, "0");
+  return Number.isNaN(d.getTime()) ? "" : `${p(d.getHours())}:${p(d.getMinutes())}`;
+};
+function syncAllButtonsState() {
+  for (const btn of $$("[data-sync-all]")) {
+    btn.disabled = syncingAll || !(data?.connectedBrokers > 0);
+    btn.classList.toggle("is-spinning", syncingAll);
+    const span = btn.querySelector("span");
+    if (span) span.textContent = syncingAll ? "동기화 중..." : (btn.dataset.syncAllLabel || "지금 동기화");
+  }
+}
+async function runSyncAll({ silent = false } = {}) {
+  if (syncingAll || window.__DEMO_API__ || !(data?.connectedBrokers > 0)) return;
+  syncingAll = true;
+  syncAllButtonsState();
+  try {
+    const res = await api("settings/sync-all", { method: "POST", body: "{}", timeout: 30000 });
+    await load();
+    if (route === "settings") loadSettings();
+    if (!silent) {
+      const okNames = res.results.filter(r => r.ok).map(r => `${r.name} ${r.syncedCount}종목`).join(" · ");
+      const failNames = res.results.filter(r => !r.ok).map(r => `${r.name} 실패`).join(", ");
+      announce(failNames ? `${okNames} 동기화 완료 (${failNames})` : `${okNames} 최신 잔고를 반영했습니다.`);
+    }
+  } catch (err) {
+    if (!silent) announce(`동기화 실패: ${err.message}`);
+  } finally {
+    syncingAll = false;
+    syncAllButtonsState();
+  }
+}
+function scheduleAutoSync() {
+  clearInterval(autoSyncTimer);
+  autoSyncTimer = null;
+  if (window.__DEMO_API__ || !data || data.dataMode !== "live" || !(data.connectedBrokers > 0)) return;
+  const mins = Number(data.autoSyncMinutes || 0);
+  if (mins <= 0) return;
+  const intervalMs = mins * 60 * 1000;
+  autoSyncTimer = setInterval(() => {
+    if (!document.hidden && !editor.open && !syncingAll) runSyncAll({ silent: true });
+  }, intervalMs);
+  if (!initialAutoSynced) {
+    initialAutoSynced = true;
+    const lastTs = data.syncedAt ? Date.parse(data.syncedAt) : 0;
+    if (!lastTs || Date.now() - lastTs >= intervalMs) {
+      setTimeout(() => { if (!document.hidden && !editor.open && !syncingAll) runSyncAll({ silent: true }); }, 400);
+    }
+  }
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden || window.__DEMO_API__ || !data || data.dataMode !== "live" || !(data.connectedBrokers > 0) || editor.open || syncingAll) return;
+  const mins = Number(data.autoSyncMinutes || 0);
+  if (mins <= 0) return;
+  const lastTs = data.syncedAt ? Date.parse(data.syncedAt) : 0;
+  if (!lastTs || Date.now() - lastTs >= mins * 60 * 1000) runSyncAll({ silent: true });
+});
 
 async function api(path, { timeout = 15000, ...options } = {}) {
   if (window.__DEMO_READY__) await window.__DEMO_READY__;
@@ -117,6 +176,7 @@ async function load() {
   try {
     data = await api("state");
     render();
+    scheduleAutoSync();
   } catch (e) {
     $("#totals").innerHTML = '<span class="muted small">합계를 확인할 수 없습니다</span>';
     content.innerHTML = `<div class="panel empty"><h1>기록을 불러오지 못했습니다</h1><p>${html(e.name === "TimeoutError" ? "서버 응답 시간이 초과되었습니다." : e.message)}</p><p>로컬 서버가 실행 중인지 확인하세요.</p><button class="button primary" id="retry">다시 불러오기</button></div>`;
@@ -159,7 +219,13 @@ function render() {
   }
   const modeLabelEl = $("#data-mode-label");
   if (modeLabelEl) {
-    modeLabelEl.textContent = data.dataMode === "live" ? "API 동기화 데이터" : "로컬 가짜 데이터";
+    if (data.dataMode === "live") {
+      const t = shortTime(data.syncedAt);
+      const autoTxt = !window.__DEMO_API__ && data.autoSyncMinutes > 0 ? ` · ${data.autoSyncMinutes}분 자동` : "";
+      modeLabelEl.textContent = `API 동기화${t ? ` ${t}` : ""}${autoTxt}`;
+    } else {
+      modeLabelEl.textContent = "로컬 가짜 데이터";
+    }
   }
 
   const routeChanged = lastRenderedRoute !== route;
@@ -210,7 +276,15 @@ function dashboard() {
 
   const usdRate = data.fxRates.find(f => f.currency === "USD")?.rate || 1400;
 
-  return pageHead("대시보드", `${dateText(data.asOf)} 기준 · ${data.dataMode === "live" ? "연결된 증권사 API 보유잔고 기준" : "가짜 데이터로 자산 현황을 살펴봅니다"}`, addButton("trades")) +
+  const syncTime = shortTime(data.syncedAt);
+  const dashSub = data.dataMode === "live"
+    ? `${dateText(data.asOf)} 기준 · 최근 동기화 ${syncTime || "—"}${!window.__DEMO_API__ && data.autoSyncMinutes > 0 ? ` · ${data.autoSyncMinutes}분마다 자동 갱신` : ""}`
+    : `${dateText(data.asOf)} 기준 · 가짜 데이터로 자산 현황을 살펴봅니다`;
+  const dashAction = !window.__DEMO_API__ && data.connectedBrokers > 0
+    ? `<div class="head-actions"><button type="button" class="button sync-now-btn${syncingAll ? " is-spinning" : ""}" data-sync-all data-sync-all-label="지금 동기화"${syncingAll ? " disabled" : ""}>${icon("refresh")}<span>${syncingAll ? "동기화 중..." : "지금 동기화"}</span></button>${addButton("trades")}</div>`
+    : addButton("trades");
+
+  return pageHead("대시보드", dashSub, dashAction) +
     `<section class="summary" aria-label="자산 요약">
       <div class="stat stat-hero">
         <div>
@@ -1015,8 +1089,23 @@ const timeText = value => {
 };
 const brokerOf = id => settings.brokers.find(b => b.id === id);
 function settingsPage() {
-  return pageHead("설정", "증권사 Open API 연결 및 보유잔고 동기화를 관리합니다.") +
-    `<div class="notice">조회 전용 연결이며 주문 기능은 없습니다. 키와 계좌번호는 Windows 자격 증명 관리자에만 저장합니다. 연결 후 아래 <strong>잔고 데이터 가져오기</strong>를 누르면 대시보드에 보유잔고가 반영됩니다.</div>
+  const autoMin = Number(data?.autoSyncMinutes ?? 5);
+  const lastTxt = data?.syncedAt ? `최근 동기화 ${timeText(data.syncedAt)}` : "아직 동기화 기록 없음";
+  const canSync = !window.__DEMO_API__ && (data?.connectedBrokers > 0);
+  const autoOpts = [[0, "끄기 (수동)"], [1, "1분마다"], [5, "5분마다 (권장)"], [15, "15분마다"], [30, "30분마다"]];
+  return pageHead("설정", "증권사 Open API 연결 및 보유잔고 자동 동기화를 관리합니다.") +
+    `<div class="notice">조회 전용 연결이며 주문 기능은 없습니다. 키와 계좌번호는 Windows 자격 증명 관리자에만 저장합니다. 연결 후 <strong>잔고 데이터 가져오기</strong>를 한 번 실행하면 이후 대시보드에서 자동·원클릭 갱신됩니다.</div>
+    <section class="panel autosync-bar" aria-label="자동 동기화 설정">
+      <div class="autosync-info">
+        <h2>자동 잔고 동기화</h2>
+        <p class="small muted">앱이 열려 있을 때 연결된 증권사의 최신 보유잔고·현재가를 주기적으로 자동 갱신합니다. · ${html(lastTxt)}</p>
+      </div>
+      <div class="autosync-controls">
+        <label class="visually-hidden" for="auto-sync-select">자동 동기화 주기</label>
+        <select id="auto-sync-select"${window.__DEMO_API__ ? " disabled" : ""}>${autoOpts.map(([v, l]) => `<option value="${v}"${v === autoMin ? " selected" : ""}>${l}</option>`).join("")}</select>
+        <button type="button" class="button primary sync-now-btn${syncingAll ? " is-spinning" : ""}" data-sync-all data-sync-all-label="전체 지금 동기화"${!canSync || syncingAll ? " disabled" : ""}>${icon("refresh")}<span>${syncingAll ? "동기화 중..." : "전체 지금 동기화"}</span></button>
+      </div>
+    </section>
     <div id="broker-cards" class="broker-grid">${brokerCards()}</div>`;
 }
 function brokerCards() {
@@ -1229,11 +1318,28 @@ function wirePage() {
     $("#preview-csv").classList.add("primary");
   });
   $("#preview-csv")?.addEventListener("click", runCsvPreview);
+  $("#auto-sync-select")?.addEventListener("change", async e => {
+    const minutes = Number(e.target.value);
+    try {
+      await api("settings/auto-sync", { method: "POST", body: JSON.stringify({ minutes }) });
+      data.autoSyncMinutes = minutes;
+      scheduleAutoSync();
+      const modeLabelEl = $("#data-mode-label");
+      if (modeLabelEl && data.dataMode === "live") {
+        const t = shortTime(data.syncedAt);
+        modeLabelEl.textContent = `API 동기화${t ? ` ${t}` : ""}${minutes > 0 ? ` · ${minutes}분 자동` : ""}`;
+      }
+      announce(minutes > 0 ? `자동 동기화를 ${minutes}분마다로 설정했습니다.` : "자동 동기화를 껐습니다. 필요할 때 '지금 동기화'를 누르세요.");
+    } catch (err) {
+      announce(`자동 동기화 설정 실패: ${err.message}`);
+    }
+  });
 }
 
 content.addEventListener("click", e => {
   const target = e.target.closest("button");
   if (!target) return;
+  if ("syncAll" in target.dataset) { runSyncAll({ silent: false }); return; }
   if (target.dataset.connect || target.dataset.guide) openConnect(target.dataset.connect || target.dataset.guide, target.dataset.connect ? "form" : "guide");
   if (target.dataset.check) checkBroker(target.dataset.check, target);
   if (target.dataset.sync) {

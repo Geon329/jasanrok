@@ -1,4 +1,4 @@
-import { openDb, state, mutate, previewCsv, importCsv, seed } from "./db.js";
+import { openDb, state, mutate, previewCsv, importCsv, seed, setAutoSyncMinutes } from "./db.js";
 import { createSettings } from "./brokers.js";
 const assets = {
   "/": "public/index.html", "/app.js": "public/app.js", "/style.css": "public/style.css",
@@ -21,6 +21,8 @@ export function createHandler(db, settings) {
         const broker=url.pathname.match(/^\/api\/settings\/(kis|kiwoom|nh|toss)(?:\/(test|check|sync))?$/);
         if(url.pathname==="/api/state"&&req.method==="GET") result=state(db);
         else if(url.pathname==="/api/settings"&&req.method==="GET") result=settings.list();
+        else if(url.pathname==="/api/settings/sync-all"&&req.method==="POST") result=await settings.syncAll();
+        else if(url.pathname==="/api/settings/auto-sync"&&req.method==="POST") result=setAutoSyncMinutes(db,(await req.json()).minutes);
         else if(broker&&req.method==="POST"&&broker[2]==="test") result=await settings.test(broker[1],await req.json());
         else if(broker&&req.method==="POST"&&broker[2]==="check") result=await settings.check(broker[1]);
         else if(broker&&req.method==="POST"&&broker[2]==="sync") result=await settings.sync(broker[1]);

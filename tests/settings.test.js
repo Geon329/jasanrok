@@ -290,4 +290,38 @@ describe("설정 API", () => {
     expect(st.summary.valueKrw).toBe(1260000);
     expect(st.instruments.find(i => i.symbol === "AAPL")?.assetClass).toBe("해외주식");
   });
+
+  test("전체 동기화(sync-all)와 자동 동기화 주기(auto-sync) 설정", async () => {
+    let price = 65000;
+    ctx = setup(url => {
+      if (url.includes("koreainvestment.com") && url.includes("/oauth2/tokenP")) {
+        return json({ access_token: TOKEN, token_type: "Bearer", expires_in: 86400, access_token_token_expired: "2026-12-08 17:00:00" });
+      }
+      if (url.includes("koreainvestment.com") && url.includes("inquire-balance")) {
+        return json({ rt_cd: "0", msg_cd: "KIOK0510", msg1: "ok", output1: [{ pdno: "005930", prdt_name: "삼성전자", hldg_qty: "10", pchs_avg_pric: "60000", prpr: String(price) }], output2: [{ dnca_tot_amt: "0", tot_evlu_amt: String(price * 10) }] });
+      }
+      return json({ error: `unexpected ${url}` }, 404);
+    });
+
+    // 연결된 증권사 없을 때 sync-all은 400
+    expect((await ctx.send("/api/settings/sync-all", "POST", {})).status).toBe(400);
+
+    // auto-sync 주기 저장 및 잘못된 값 거부
+    expect((await ctx.send("/api/settings/auto-sync", "POST", { minutes: 15 })).body).toEqual({ autoSyncMinutes: 15 });
+    expect((await ctx.send("/api/state")).body.autoSyncMinutes).toBe(15);
+    expect((await ctx.send("/api/settings/auto-sync", "POST", { minutes: 99 })).status).toBe(400);
+
+    // 연결 후 sync-all 2회 호출 시 토큰은 1회만 발급하고 변경된 시세를 즉시 반영
+    await ctx.send("/api/settings/kis/test", "POST", kisInput);
+    const first = await ctx.send("/api/settings/sync-all", "POST", {});
+    expect(first.status).toBe(200);
+    expect(first.body.okCount).toBe(1);
+    expect((await ctx.send("/api/state")).body.summary.valueKrw).toBe(650000);
+
+    price = 72000;
+    const second = await ctx.send("/api/settings/sync-all", "POST", {});
+    expect(second.status).toBe(200);
+    expect((await ctx.send("/api/state")).body.summary.valueKrw).toBe(720000);
+    expect(ctx.calls.filter(c => c.url.includes("/oauth2/")).length).toBe(1);
+  });
 });
