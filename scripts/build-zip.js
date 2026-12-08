@@ -18,6 +18,7 @@ const files = [
   "calculations.js",
   "README.md",
   "DESIGN.md",
+  "APP_UI_FRAMEWORK.md",
   ".gitignore",
   "public/index.html",
   "public/style.css",

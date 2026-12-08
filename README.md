@@ -117,6 +117,7 @@ broker,account,symbol,date,side,quantity,price,fee,fxRate
 - `calculations.js`: 이동평균, 손익, 배당, CSV 파서.
 - `public/`: 프레임워크 없는 HTML/CSS/JS와 직접 그린 SVG 차트.
 - `DESIGN.md`: 색·글꼴·배치·상태 계약.
+- `APP_UI_FRAMEWORK.md`: 모바일 앱 UI 프레임워크 규칙서 (Zero-Shift·2열 리스트·단일 축 차트·시각 QA 게이트).
 - `tests/calculations.test.js`: 수수료 포함 평단, 부분/전체 매도, 환율, 실현·미실현, 배당, 롤백, CSV, 초기화.
 - `tests/settings.test.js`: 증권사별 토큰 요청 형식, 응답·SQLite에 비밀값 없음, 계좌 마스킹, 토큰 재사용, 오류 메시지, 연결 해제, 주문 경로 없음(가짜 fetch·가짜 자격 증명 저장소 사용).
 - `shots/`: 1440 CSS px 데스크톱(DPR 2)과 390 CSS px 모바일(DPR 3) 화면. `*-full.png`는 전체 본문, `*-content.png`는 모바일 본문 영역입니다. `shots/settings/`는 설정 화면(연결 전·발급 방법·성공·오류·상태별 카드, 밝음/어두움)이며 모의 응답으로 찍었습니다.
