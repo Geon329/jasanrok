@@ -1,0 +1,206 @@
+import { Database } from "bun:sqlite";
+import { mkdirSync } from "node:fs";
+import { positions, valuePositions, totals, parseCsv } from "./calculations.js";
+
+export const AS_OF = "2026-12-07";
+export const START = "2020-12-01";
+export function openDb(path = `${import.meta.dir}/data/assets.sqlite`) {
+  if (path !== ":memory:") mkdirSync(`${import.meta.dir}/data`, { recursive: true });
+  const db = new Database(path, { strict: true });
+  db.run(`PRAGMA foreign_keys=ON;
+    CREATE TABLE IF NOT EXISTS accounts(id INTEGER PRIMARY KEY, broker TEXT NOT NULL, name TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS instruments(id INTEGER PRIMARY KEY, symbol TEXT UNIQUE NOT NULL, name TEXT NOT NULL, assetClass TEXT NOT NULL, currency TEXT NOT NULL, faceValue REAL, couponRate REAL, maturityDate TEXT, couponMonths INTEGER);
+    CREATE TABLE IF NOT EXISTS trades(id INTEGER PRIMARY KEY AUTOINCREMENT, accountId INTEGER NOT NULL REFERENCES accounts(id), instrumentId INTEGER NOT NULL REFERENCES instruments(id), date TEXT NOT NULL, side TEXT NOT NULL CHECK(side IN ('buy','sell')), quantity REAL NOT NULL CHECK(quantity>0), price REAL NOT NULL CHECK(price>0), fee REAL NOT NULL CHECK(fee>=0), fxRate REAL NOT NULL CHECK(fxRate>0));
+    CREATE TABLE IF NOT EXISTS dividends(id INTEGER PRIMARY KEY AUTOINCREMENT, accountId INTEGER NOT NULL REFERENCES accounts(id), instrumentId INTEGER NOT NULL REFERENCES instruments(id), date TEXT NOT NULL, gross REAL NOT NULL CHECK(gross>0), tax REAL NOT NULL CHECK(tax>=0 AND tax<=gross), fxRate REAL NOT NULL CHECK(fxRate>0));
+    CREATE TABLE IF NOT EXISTS daily_prices(instrumentId INTEGER NOT NULL REFERENCES instruments(id), date TEXT NOT NULL, close REAL NOT NULL CHECK(close>0), PRIMARY KEY(instrumentId,date));
+    CREATE TABLE IF NOT EXISTS fx_rates(currency TEXT NOT NULL, date TEXT NOT NULL, rate REAL NOT NULL CHECK(rate>0), PRIMARY KEY(currency,date));
+    CREATE INDEX IF NOT EXISTS trades_date ON trades(date,id);
+    CREATE INDEX IF NOT EXISTS dividends_date ON dividends(date,id);
+    CREATE TABLE IF NOT EXISTS broker_connections(broker TEXT PRIMARY KEY CHECK(broker IN ('kis','kiwoom','nh')), environment TEXT NOT NULL CHECK(environment IN ('real','mock')), accountMasked TEXT, status TEXT NOT NULL CHECK(status IN ('connected','error')), checkedAt TEXT NOT NULL, message TEXT);`);
+  if (!db.query("SELECT id FROM accounts LIMIT 1").get()) seed(db);
+  return db;
+}
+
+export function seed(db) {
+  db.transaction(() => {
+    for (const table of ["trades", "dividends", "daily_prices", "fx_rates", "instruments", "accounts"]) db.run(`DELETE FROM ${table}`);
+    db.run("DELETE FROM sqlite_sequence WHERE name IN ('trades','dividends')");
+    const accounts = [[1,"키움증권","종합 위탁"],[2,"한국투자증권","중개형 ISA"],[3,"NH 나무","연금저축"],[4,"한국투자증권","해외주식"]];
+    for (const a of accounts) db.query("INSERT INTO accounts VALUES(?,?,?)").run(...a);
+    const instruments = [
+      [1,"069500","KODEX 200","국내ETF","KRW",null,null,null,null],
+      [2,"458730","TIGER 미국배당다우존스","국내ETF","KRW",null,null,null,null],
+      [3,"VOO","Vanguard S&P 500","해외ETF","USD",null,null,null,null],
+      [4,"SCHD","Schwab US Dividend Equity","해외ETF","USD",null,null,null,null],
+      [5,"005930","삼성전자","국내주식","KRW",null,null,null,null],
+      [6,"000660","SK하이닉스","국내주식","KRW",null,null,null,null],
+      [7,"AAPL","Apple","해외주식","USD",null,null,null,null],
+      [8,"MSFT","Microsoft","해외주식","USD",null,null,null,null],
+      [9,"KR103502","국고채 03250-2806","채권","KRW",10000,3.25,"2028-06-10",6],
+      [10,"US91282C","미국 국채 4.25% 2028","채권","USD",1000,4.25,"2028-11-15",6]
+    ];
+    for (const i of instruments) db.query("INSERT INTO instruments VALUES(?,?,?,?,?,?,?,?,?)").run(...i);
+    const finalPrices = [37650,13780,584.3,28.45,61800,176400,237.49,426.31,10080,1012.5];
+    const days = Math.round((Date.parse(AS_OF)-Date.parse(START))/86400000);
+    const priceInsert = db.query("INSERT INTO daily_prices VALUES(?,?,?)");
+    const fxInsert = db.query("INSERT INTO fx_rates VALUES(?,?,?)");
+    for (let day = 0; day <= days; day++) {
+      const date = new Date(Date.parse(START)+day*86400000).toISOString().slice(0,10);
+      const progress = day/days;
+      fxInsert.run("USD",date, Math.round((1180+250*progress+35*Math.sin(day/79)-35*Math.sin(days/79))*100)/100);
+      for (let n=0;n<instruments.length;n++) {
+        const factor = n>=8 ? 0.99+0.01*progress+0.009*(Math.sin(day/80+n)-Math.sin(days/80+n)) : 0.62+0.38*progress+0.065*(Math.sin(day/51+n)-Math.sin(days/51+n))*progress;
+        priceInsert.run(n+1,date,Math.round(finalPrices[n]*factor*100)/100);
+      }
+    }
+    const tradeInsert = db.query("INSERT INTO trades(accountId,instrumentId,date,side,quantity,price,fee,fxRate) VALUES(?,?,?,?,?,?,?,?)");
+    const allocations = [[1,1,500],[2,2,1100],[4,3,85],[4,4,360],[1,5,180],[1,6,60],[4,7,45],[4,8,35],[3,9,2400],[4,10,15]];
+    for (let n=0;n<allocations.length;n++) {
+      const [account,instrument,quantity] = allocations[n];
+      for (const [date,portion,discount] of [["2021-01-15",0.4,1],["2024-05-20",0.35,1.03],["2026-08-12",0.25,n===4?1.3:0.99]]) {
+        const price = db.query("SELECT close FROM daily_prices WHERE instrumentId=? AND date=?").get(instrument,date).close*discount;
+        const fx = instruments[n][4]==="KRW"?1:db.query("SELECT rate FROM fx_rates WHERE date=? AND currency='USD'").get(date).rate;
+        const entryPrice=n===4?({"2021-01-15":73500,"2024-05-20":78000,"2026-08-12":66700}[date]):Math.round(price*100)/100;
+        tradeInsert.run(account,instrument,date,"buy",quantity*portion,entryPrice,0,fx);
+      }
+    }
+    tradeInsert.run(1,5,"2026-10-14","sell",20,62000,186,1);
+    tradeInsert.run(4,7,"2026-10-20","sell",5,229.5,1.15,1410);
+    const dividendInsert = db.query("INSERT INTO dividends(accountId,instrumentId,date,gross,tax,fxRate) VALUES(?,?,?,?,?,?)");
+    for(let year=2024;year<=2026;year++) for(let month=1;month<=12;month++) {
+      const date = `${year}-${String(month).padStart(2,"0")}-20`;
+      if(date>AS_OF) continue;
+      const usd = db.query("SELECT rate FROM fx_rates WHERE date=? AND currency='USD'").get(date).rate;
+      dividendInsert.run(2,2,date,23000+(year-2024)*4200+month*120,Math.round((23000+(year-2024)*4200+month*120)*0.154),1);
+      if(month%3===0) {
+        dividendInsert.run(4,4,date,85+month*2,Math.round((85+month*2)*15)/100,usd);
+        dividendInsert.run(1,5,date,52000,8008,1);
+        dividendInsert.run(4,3,date,113+month,Math.round((113+month)*15)/100,usd);
+      }
+    }
+  })();
+}
+
+function all(db, table) { return db.query(`SELECT * FROM ${table}`).all(); }
+export function state(db) {
+  const accounts=all(db,"accounts"), instruments=all(db,"instruments"), trades=all(db,"trades"), dividends=all(db,"dividends");
+  const prices=all(db,"daily_prices"), fxRates=all(db,"fx_rates");
+  const lastPrices = new Map(prices.filter(p=>p.date===AS_OF).map(p=>[p.instrumentId,p.close]));
+  const lastFx = new Map(fxRates.filter(f=>f.date===AS_OF).map(f=>[f.currency,f.rate]));
+  const valued=valuePositions(trades,instruments,lastPrices,lastFx,dividends);
+  const summary=totals(valued,dividends);
+  const priceByDate = new Map(), fxByDate = new Map();
+  for(const p of prices) { if(!priceByDate.has(p.date)) priceByDate.set(p.date,new Map()); priceByDate.get(p.date).set(p.instrumentId,p.close); }
+  for(const f of fxRates) { if(!fxByDate.has(f.date)) fxByDate.set(f.date,new Map()); fxByDate.get(f.date).set(f.currency,f.rate); }
+  const trend=[];
+  const ordered=[...trades].sort((a,b)=>a.date.localeCompare(b.date)||a.id-b.id);
+  let used=[], cursor=0, held=[];
+  for(const date of [...priceByDate.keys()].sort()) {
+    let changed=false;
+    while(cursor<ordered.length&&ordered[cursor].date<=date) {used.push(ordered[cursor++]);changed=true;}
+    if(changed) held=positions(used);
+    if(!held.length) continue;
+    const costKrw=held.reduce((s,h)=>s+h.costKrw,0);
+    const valueKrw=held.reduce((s,h)=>s+h.quantity*priceByDate.get(date).get(h.instrumentId)*(instruments.find(i=>i.id===h.instrumentId).currency==="KRW"?1:fxByDate.get(date).get("USD")),0);
+    trend.push({date,costKrw,valueKrw,returnPct:costKrw?(valueKrw/costKrw-1)*100:0});
+  }
+  const holdings=valued.filter(h=>h.quantity>0);
+  const bonds=holdings.filter(h=>instruments.find(i=>i.id===h.instrumentId).assetClass==="채권").map(h=>{
+    const i=instruments.find(i=>i.id===h.instrumentId), schedule=[];
+    let date=new Date(`${i.maturityDate}T00:00:00Z`);
+    while(date.toISOString().slice(0,10)>AS_OF) {
+      const d=date.toISOString().slice(0,10);
+      schedule.unshift({date:d,interestKrw:h.quantity*i.faceValue*i.couponRate/100*i.couponMonths/12*h.fxRate,principalKrw:d===i.maturityDate?h.quantity*i.faceValue*h.fxRate:0});
+      date.setUTCMonth(date.getUTCMonth()-i.couponMonths);
+    }
+    return {...h,faceValue:i.faceValue,couponRate:i.couponRate,maturityDate:i.maturityDate,nextCouponDate:schedule[0]?.date,schedule};
+  });
+  return {asOf:AS_OF,accounts,instruments,trades,dividends,holdings,summary,trend,bonds,fxRates:fxRates.filter(f=>f.date===AS_OF)};
+}
+
+const FIELD_LABELS = { accountId: "계좌", instrumentId: "종목", quantity: "수량", price: "단가", fee: "수수료", fxRate: "환율", gross: "세전 금액", tax: "세금" };
+const CSV_REQUIRED = ["broker", "account", "symbol", "date", "side", "quantity", "price", "fee", "fxRate"];
+
+export function validate(db, kind, raw) {
+  const fields=kind==="trades"?["accountId","instrumentId","date","side","quantity","price","fee","fxRate"]:["accountId","instrumentId","date","gross","tax","fxRate"];
+  const r=Object.fromEntries(fields.map(k=>[k,raw[k]]));
+  for(const k of fields.filter(k=>!["date","side"].includes(k))) {
+    if(r[k]===""||r[k]===null||r[k]===undefined||!Number.isFinite(Number(r[k]))) throw new Error(`${FIELD_LABELS[k]||k}: 숫자를 입력하세요.`);
+    r[k]=Number(r[k]);
+  }
+  if(!Number.isInteger(r.accountId)||!db.query("SELECT id FROM accounts WHERE id=?").get(r.accountId)) throw new Error("계좌를 선택하세요.");
+  const instrument=db.query("SELECT * FROM instruments WHERE id=?").get(r.instrumentId);
+  if(!instrument) throw new Error("종목을 선택하세요.");
+  if(typeof r.date!=="string"||!/^\d{4}-\d{2}-\d{2}$/.test(r.date)||!Number.isFinite(Date.parse(r.date))||new Date(r.date).toISOString().slice(0,10)!==r.date||r.date<START||r.date>AS_OF) throw new Error(`날짜는 ${START} ~ ${AS_OF}의 유효한 날짜여야 합니다.`);
+  if(r.fxRate<=0||r.fxRate>1000000||(instrument.currency==="KRW"&&r.fxRate!==1)) throw new Error("원화 환율은 1, 외화 환율은 0보다 큰 값이어야 합니다.");
+  if(kind==="trades") {
+    if(!["buy","sell"].includes(r.side)||r.quantity<=0||r.price<=0||r.fee<0||r.fee>r.quantity*r.price||r.quantity*r.price*r.fxRate>1e14) throw new Error("구분·수량·단가·수수료를 확인하세요. 수수료는 거래금액 이하여야 합니다.");
+  } else if(r.gross<=0||r.tax<0||r.tax>r.gross||r.gross*r.fxRate>1e14) throw new Error("세전 금액은 0보다 커야 하고 세금은 세전 금액 이하여야 합니다.");
+  return r;
+}
+
+export function mutate(db, kind, method, id, raw) {
+  return db.transaction(()=>{
+    if(id!==null&&!db.query(`SELECT id FROM ${kind} WHERE id=?`).get(id)) throw new Error("항목을 찾을 수 없습니다. 다시 불러오세요.");
+    if(method==="DELETE") db.query(`DELETE FROM ${kind} WHERE id=?`).run(id);
+    else {
+      const row=validate(db,kind,raw), keys=Object.keys(row);
+      if(method==="POST") db.query(`INSERT INTO ${kind}(${keys.join(",")}) VALUES(${keys.map(()=>"?").join(",")})`).run(...Object.values(row));
+      else db.query(`UPDATE ${kind} SET ${keys.map(k=>`${k}=?`).join(",")} WHERE id=?`).run(...Object.values(row),id);
+    }
+    if(kind==="trades") positions(all(db,"trades"));
+    return {ok:true};
+  })();
+}
+
+export function previewCsv(db, csv) {
+  if(typeof csv!=="string"||csv.length>1000000) throw new Error("1MB 이하 CSV 파일을 선택하세요.");
+  const parsed=parseCsv(csv);
+  if(parsed.length>1000) throw new Error("한 번에 1,000행까지 가져올 수 있습니다.");
+  const missing=CSV_REQUIRED.filter(col=>!(col in parsed[0]));
+  if(missing.length) throw new Error(`필수 CSV 열이 없습니다: ${missing.join(", ")}`);
+  const rows=[], errors=[], existing=all(db,"trades");
+  const keys=["accountId","instrumentId","date","side","quantity","price","fee","fxRate"];
+  const signature=t=>JSON.stringify(keys.map(k=>t[k]));
+  const seen=new Set(existing.map(signature)); let duplicates=0;
+  for(let index=0;index<parsed.length;index++) {
+    const r=parsed[index];
+    try {
+      const account=db.query("SELECT id FROM accounts WHERE broker=? AND name=?").get(r.broker,r.account);
+      if(!account) throw new Error(`등록되지 않은 증권사·계좌입니다 (${r.broker||"비어 있음"} / ${r.account||"비어 있음"}).`);
+      const instrument=db.query("SELECT id FROM instruments WHERE symbol=?").get(r.symbol);
+      if(!instrument) {
+        const zeroHint=/^\d{1,5}$/.test(r.symbol||"")?" Excel 저장 시 앞자리 0이 사라졌는지 확인하세요.":"";
+        throw new Error(`등록되지 않은 종목코드입니다 (${r.symbol||"비어 있음"}).${zeroHint}`);
+      }
+      const row=validate(db,"trades",{...r,accountId:account.id,instrumentId:instrument.id});
+      const key=signature(row);
+      if(seen.has(key)) duplicates++; else {rows.push(row);seen.add(key);}
+    } catch(e) {errors.push(`${index+2}행: ${e.message}`);}
+  }
+  if(!errors.length) {
+    try {positions([...existing,...rows.map((r,n)=>({...r,id:1e9+n}))]);}
+    catch(e){errors.push(e.message);}
+  }
+  return {rows,errors,duplicates};
+}
+
+export function importCsv(db,csv) {
+  return db.transaction(()=>{
+    const preview=previewCsv(db,csv);
+    if(preview.errors.length) throw new Error(preview.errors.join("\n"));
+    if(!preview.rows.length) throw new Error("가져올 새 거래가 없습니다.");
+    for(const row of [...preview.rows].sort((a,b)=>a.date.localeCompare(b.date))) {
+      const keys=Object.keys(row);
+      db.query(`INSERT INTO trades(${keys.join(",")}) VALUES(${keys.map(()=>"?").join(",")})`).run(...Object.values(row));
+    }
+    positions(all(db,"trades"));
+    return {ok:true,imported:preview.rows.length,duplicates:preview.duplicates};
+  })();
+}
+
+if(import.meta.main) {
+  const db=openDb();
+  if(process.argv.includes("--reset")) {seed(db);console.log("가짜 데이터 초기화 완료");}
+  db.close();
+}

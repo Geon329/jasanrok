@@ -1,0 +1,3 @@
+broker,account,symbol,date,side,quantity,price,fee,fxRate
+키움증권,종합 위탁,005930,2026-12-01,buy,10,61000,91.5,1
+키움증권,종합 위탁,069500,2026-12-02,buy,5,37200,27.9,1

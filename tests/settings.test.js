@@ -1,0 +1,182 @@
+import { test, expect, describe, beforeEach } from "bun:test";
+import { openDb } from "../db.js";
+import { createHandler } from "../server.js";
+import { createSettings, tokenRequest, kisBalanceRequest, parseToken, maskAccount } from "../brokers.js";
+
+const KEY = "PSkeyAAAA1111", SECRET = "secretBBBB2222", CANO = "12345678", TOKEN = "tokenCCCC3333";
+const NOW = Date.parse("2026-12-07T08:00:00Z");
+const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
+
+function fakeSecrets() {
+  const store = new Map();
+  return { store, get: async ({ service, name }) => store.get(`${service}/${name}`) ?? null, set: async ({ service, name, value }) => { store.set(`${service}/${name}`, value); }, delete: async ({ service, name }) => store.delete(`${service}/${name}`) };
+}
+function setup(responder) {
+  const db = openDb(":memory:"), secrets = fakeSecrets(), calls = [];
+  const fetch = async (url, init) => { calls.push({ url, init }); return responder(url, init); };
+  const handler = createHandler(db, createSettings({ db, fetch, secrets, now: () => NOW }));
+  const send = async (path, method = "GET", body) => {
+    const response = await handler(new Request(`http://127.0.0.1:4317${path}`, { method, headers: method === "GET" ? {} : { "content-type": "application/json" }, body: method === "GET" ? undefined : JSON.stringify(body ?? {}) }));
+    return { status: response.status, text: await response.clone().text(), body: await response.json() };
+  };
+  return { db, secrets, calls, send };
+}
+const kisOk = url => url.includes("/oauth2/tokenP")
+  ? json({ access_token: TOKEN, token_type: "Bearer", expires_in: 86400, access_token_token_expired: "2026-12-08 17:00:00" })
+  : json({ rt_cd: "0", msg_cd: "20310000", msg1: "모의투자 조회가 완료되었습니다.", output1: [{ pdno: "005930", hldg_qty: "10" }, { pdno: "000660", hldg_qty: "0" }], output2: [{ dnca_tot_amt: "1500000", tot_evlu_amt: "2300000" }] });
+const kisInput = { environment: "mock", appKey: KEY, appSecret: SECRET, cano: CANO, productCode: "01" };
+const leaks = text => [KEY, SECRET, CANO, TOKEN].filter(v => text.includes(v));
+
+describe("증권사별 토큰 요청", () => {
+  const creds = { appKey: KEY, appSecret: SECRET };
+  test("KIS: 실전/모의 도메인의 /oauth2/tokenP, JSON appkey·appsecret", () => {
+    const real = tokenRequest("kis", "real", creds), mock = tokenRequest("kis", "mock", creds);
+    expect(real.url).toBe("https://openapi.koreainvestment.com:9443/oauth2/tokenP");
+    expect(mock.url).toBe("https://openapivts.koreainvestment.com:29443/oauth2/tokenP");
+    expect(real.init.method).toBe("POST");
+    expect(JSON.parse(real.init.body)).toEqual({ grant_type: "client_credentials", appkey: KEY, appsecret: SECRET });
+  });
+  test("키움: api/mockapi 도메인의 /oauth2/token, JSON appkey·secretkey", () => {
+    expect(tokenRequest("kiwoom", "real", creds).url).toBe("https://api.kiwoom.com/oauth2/token");
+    const mock = tokenRequest("kiwoom", "mock", creds);
+    expect(mock.url).toBe("https://mockapi.kiwoom.com/oauth2/token");
+    expect(mock.init.headers["Content-Type"]).toBe("application/json;charset=UTF-8");
+    expect(JSON.parse(mock.init.body)).toEqual({ grant_type: "client_credentials", appkey: KEY, secretkey: SECRET });
+  });
+  test("NH: 모의를 골라도 운영 서버에서 쿼리스트링으로 발급", () => {
+    for (const env of ["real", "mock"]) {
+      const { url, init } = tokenRequest("nh", env, creds), parsed = new URL(url);
+      expect(parsed.origin + parsed.pathname).toBe("https://api.nhplug.com:8443/oauth2/token");
+      expect(Object.fromEntries(parsed.searchParams)).toEqual({ appkey: KEY, appsecretkey: SECRET, grant_type: "client_credentials", scope: "oob" });
+      expect(init.headers["Content-Type"]).toBe("application/x-www-form-urlencoded");
+      expect(init.body).toBeUndefined();
+    }
+  });
+  test("KIS 잔고조회는 GET, 실전 TTTC8434R / 모의 VTTC8434R", () => {
+    const creds2 = { ...creds, cano: CANO, productCode: "01" };
+    const real = kisBalanceRequest("real", creds2, TOKEN), mock = kisBalanceRequest("mock", creds2, TOKEN);
+    expect(real.init.method).toBe("GET");
+    expect(real.init.headers.tr_id).toBe("TTTC8434R");
+    expect(mock.init.headers.tr_id).toBe("VTTC8434R");
+    expect(mock.init.headers.authorization).toBe(`Bearer ${TOKEN}`);
+    const q = new URL(mock.url).searchParams;
+    expect(new URL(mock.url).pathname).toBe("/uapi/domestic-stock/v1/trading/inquire-balance");
+    expect([q.get("CANO"), q.get("ACNT_PRDT_CD")]).toEqual([CANO, "01"]);
+  });
+  test("토큰 만료 시각: KIS·키움은 KST 일시, NH는 expires_in", () => {
+    expect(parseToken("kis", { access_token: "a", access_token_token_expired: "2026-12-08 17:00:00" }, NOW).expiresAt).toBe(Date.parse("2026-12-08T08:00:00Z"));
+    expect(parseToken("kiwoom", { return_code: 0, token: "b", expires_dt: "20261208170000" }, NOW).expiresAt).toBe(Date.parse("2026-12-08T08:00:00Z"));
+    expect(parseToken("kiwoom", { return_code: 8005, return_msg: "x" }, NOW)).toBeNull();
+    expect(parseToken("nh", { access_token: "c", expires_in: 86400 }, NOW).expiresAt).toBe(NOW + 86400000);
+  });
+});
+
+describe("설정 API", () => {
+  let ctx;
+  beforeEach(() => { ctx = setup(kisOk); });
+
+  test("처음에는 세 증권사 모두 연결 안 됨, 응답에 비밀값 없음", async () => {
+    const { status, body } = await ctx.send("/api/settings");
+    expect(status).toBe(200);
+    expect(body.brokers.map(b => [b.id, b.connection.status])).toEqual([["kis", "none"], ["kiwoom", "none"], ["nh", "none"]]);
+  });
+
+  test("KIS 연결 테스트 성공: 마스킹 계좌, 읽은 잔고, 비밀값은 저장소에만", async () => {
+    const result = await ctx.send("/api/settings/kis/test", "POST", kisInput);
+    expect(result.status).toBe(200);
+    expect(result.body.connection).toMatchObject({ status: "connected", environment: "mock", accountMasked: "****5678-01" });
+    expect(result.body.steps.map(s => s.label)).toEqual(["접근토큰 발급", "주식잔고조회"]);
+    expect(result.body.steps[1].detail).toContain("보유 1종목");
+    expect(result.body.steps[1].detail).toContain("예수금총금액 1,500,000원");
+    expect(leaks(result.text)).toEqual([]);
+    const list = await ctx.send("/api/settings");
+    expect(leaks(list.text)).toEqual([]);
+    expect(list.body.brokers[0].connection.accountMasked).toBe("****5678-01");
+    const rows = JSON.stringify(ctx.db.query("SELECT * FROM broker_connections").all());
+    expect(leaks(rows)).toEqual([]);
+    expect(JSON.parse(ctx.secrets.store.get("jasanrok/broker:kis"))).toEqual({ appKey: KEY, appSecret: SECRET, cano: CANO, productCode: "01" });
+    expect(ctx.calls.map(c => new URL(c.url).pathname)).toEqual(["/oauth2/tokenP", "/uapi/domestic-stock/v1/trading/inquire-balance"]);
+  });
+
+  test("토큰은 메모리에서 재사용: 다시 확인하면 KIS는 잔고조회만 호출", async () => {
+    await ctx.send("/api/settings/kis/test", "POST", kisInput);
+    const check = await ctx.send("/api/settings/kis/check", "POST");
+    expect(check.status).toBe(200);
+    expect(check.body.steps[0]).toMatchObject({ label: "접근토큰", reused: true });
+    expect(ctx.calls.filter(c => c.url.includes("/oauth2/")).length).toBe(1);
+    expect(ctx.calls.length).toBe(3);
+  });
+
+  test("키움 오류: 정확한 코드·메시지를 보여 주고 아무것도 저장하지 않음", async () => {
+    ctx = setup(() => json({ return_code: 8005, return_msg: `[8005:Token이 유효하지 않습니다] 등록되지 않은 IP입니다 appkey=${KEY}` }, 200));
+    const result = await ctx.send("/api/settings/kiwoom/test", "POST", { environment: "real", appKey: KEY, appSecret: SECRET });
+    expect(result.status).toBe(400);
+    expect(result.body.error).toContain("접근토큰 발급 실패 · HTTP 200 · return_code 8005");
+    expect(result.body.error).toContain("등록되지 않은 IP입니다");
+    expect(leaks(result.text)).toEqual([]);
+    expect(ctx.secrets.store.size).toBe(0);
+    expect((await ctx.send("/api/settings")).body.brokers[1].connection.status).toBe("none");
+  });
+
+  test("네트워크 오류 메시지에 쿼리스트링 비밀값이 섞이지 않음 (NH)", async () => {
+    ctx = setup(url => { throw new Error(`Unable to connect ${url}`); });
+    const result = await ctx.send("/api/settings/nh/test", "POST", { environment: "mock", appKey: KEY, appSecret: SECRET });
+    expect(result.status).toBe(400);
+    expect(result.body.error).toContain("api.nhplug.com:8443 연결 오류");
+    expect(leaks(result.text)).toEqual([]);
+  });
+
+  test("다시 확인 실패는 오류 상태와 메시지를 저장하고 키는 유지", async () => {
+    let fail = false;
+    ctx = setup((url, init) => fail ? json({ error_code: "EGW00123", error_description: "기간이 만료된 token 입니다." }, 500) : kisOk(url, init));
+    await ctx.send("/api/settings/kis/test", "POST", kisInput);
+    fail = true;
+    const check = await ctx.send("/api/settings/kis/check", "POST");
+    expect(check.status).toBe(400);
+    expect(check.body.error).toBe("주식잔고조회 실패 · HTTP 500 · error_code EGW00123 · 기간이 만료된 token 입니다.");
+    const connection = (await ctx.send("/api/settings")).body.brokers[0].connection;
+    expect(connection).toMatchObject({ status: "error", message: check.body.error });
+    expect(ctx.secrets.store.size).toBe(1);
+  });
+
+  test("입력 검증: 계좌번호 자리수와 환경", async () => {
+    expect((await ctx.send("/api/settings/kis/test", "POST", { ...kisInput, cano: "1234" })).body.error).toContain("계좌번호 앞 8자리");
+    expect((await ctx.send("/api/settings/kis/test", "POST", { ...kisInput, environment: "paper" })).body.error).toContain("환경");
+    expect(ctx.calls.length).toBe(0);
+  });
+
+  test("연결 해제는 저장소 비밀값과 상태를 지움", async () => {
+    await ctx.send("/api/settings/kis/test", "POST", kisInput);
+    const result = await ctx.send("/api/settings/kis", "DELETE");
+    expect(result.body.connection.status).toBe("none");
+    expect(ctx.secrets.store.size).toBe(0);
+    expect(ctx.db.query("SELECT count(*) n FROM broker_connections").get().n).toBe(0);
+    expect((await ctx.send("/api/settings/kis/check", "POST")).body.error).toContain("저장된 연결이 없습니다");
+  });
+
+  test("매매 경로는 없음: 라우트 404, 호출 주소는 토큰·잔고조회뿐, 코드에 주문 경로 없음", async () => {
+    for (const path of ["/api/settings/kis/order", "/api/orders", "/api/settings/kiwoom/order-cash", "/api/trade"]) expect((await ctx.send(path, "POST", {})).status).toBe(404);
+    await ctx.send("/api/settings/kis/test", "POST", kisInput);
+    await ctx.send("/api/settings/kis/check", "POST");
+    const allowed = ["/oauth2/tokenP", "/oauth2/token", "/uapi/domestic-stock/v1/trading/inquire-balance"];
+    for (const { url, init } of ctx.calls) {
+      expect(allowed).toContain(new URL(url).pathname);
+      if (url.includes("inquire-balance")) expect(init.method).toBe("GET");
+    }
+    const source = await Bun.file(`${import.meta.dir}/../brokers.js`).text();
+    expect(source).not.toMatch(/order/i);
+    expect(source).not.toMatch(/kt1000|TTTC08|hashkey/i);
+  });
+
+  test("다른 출처의 요청은 거부", async () => {
+    const db = openDb(":memory:");
+    const handler = createHandler(db, createSettings({ db, fetch: kisOk, secrets: fakeSecrets() }));
+    const response = await handler(new Request("http://127.0.0.1:4317/api/settings/kis/test", { method: "POST", headers: { "content-type": "application/json", origin: "https://evil.example" }, body: JSON.stringify(kisInput) }));
+    expect(response.status).toBe(403);
+  });
+
+  test("계좌 마스킹은 뒤 4자리와 상품코드만", () => {
+    expect(maskAccount("12345678", "22")).toBe("****5678-22");
+    expect(maskAccount(undefined, undefined)).toBeNull();
+  });
+});

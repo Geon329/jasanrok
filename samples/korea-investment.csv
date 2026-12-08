@@ -1,0 +1,3 @@
+broker,account,symbol,date,side,quantity,price,fee,fxRate
+한국투자증권,해외주식,VOO,2026-12-01,buy,2,580.5,1.16,1428
+한국투자증권,중개형 ISA,458730,2026-12-03,buy,30,13680,0,1

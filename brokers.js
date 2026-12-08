@@ -1,0 +1,273 @@
+// 증권사 Open API 연결: 토큰 발급과 (KIS만) 잔고 조회 1회. 매매 기능은 넣지 않는다.
+// 앱키·시크릿·계좌번호 전체는 OS 자격 증명 저장소(Bun.secrets)에만, 토큰은 메모리에만 둔다.
+const SERVICE = "jasanrok";
+const TIMEOUT_MS = 10000;
+const REUSE_MARGIN_MS = 60000;
+
+const BASE = {
+  // KIS 도메인: 공식 샘플 kis_devlp.yaml (https://github.com/koreainvestment/open-trading-api)
+  kis: { real: "https://openapi.koreainvestment.com:9443", mock: "https://openapivts.koreainvestment.com:29443" },
+  kiwoom: { real: "https://api.kiwoom.com", mock: "https://mockapi.kiwoom.com" },
+  // NH 접근토큰은 운영 서버에서만 발급하고 모의 호출에도 같은 토큰을 쓴다.
+  nh: { real: "https://api.nhplug.com:8443", mock: "https://api.nhplug.com:8443" }
+};
+
+const keyField = label => ({ name: "appKey", label, type: "text" });
+const secretField = label => ({ name: "appSecret", label, type: "password" });
+
+export const BROKERS = [
+  {
+    id: "kis", name: "한국투자증권", service: "KIS Developers (REST)",
+    needs: "앱키 · 앱시크릿 · 계좌번호",
+    testSummary: "토큰 발급 + 잔고조회 1회",
+    fields: [keyField("앱키 (App Key)"), secretField("앱시크릿 (App Secret)"),
+      { name: "cano", label: "계좌번호 앞 8자리", type: "text", pattern: "\\d{8}", inputmode: "numeric" },
+      { name: "productCode", label: "계좌상품코드 (뒤 2자리)", type: "text", pattern: "\\d{2}", inputmode: "numeric", value: "01", hint: "종합계좌는 01입니다. 연금저축(22) 계좌로 잔고조회가 되는지는 공식 자료로 확인하지 못했습니다(미확인)." }],
+    environmentHint: "모의는 별도 모의계좌와 모의 전용 앱키가 필요합니다.",
+    steps: [
+      "한국투자증권 계좌를 HTS ID에 연결합니다. API 신청과 앱정보 발급은 HTS ID에 연결된 계좌만 가능합니다.",
+      "한국투자증권 홈페이지 또는 MTS 앱에서 Open API(KIS Developers) 서비스를 먼저 신청합니다. 신청 후 알림톡 등으로 포털 로그인용 임시 ID·비밀번호가 발급됩니다.",
+      "KIS Developers 포털에 로그인해 신청한 종합계좌 단위로 앱키와 앱시크릿을 발급받습니다. 같은 종합계좌 하위 상품계좌는 동일 앱키를 공유하며, 호출 제한도 이 계좌(앱키) 단위입니다.",
+      "모의투자로 시험하려면 모의계좌와 모의 전용 앱키를 따로 발급받습니다. 실전과 모의는 접속 주소가 다르고, 일부 API는 모의에서 쓸 수 없습니다.",
+      "해외주식 잔고를 받으려면 해외주식 서비스(해외증권 거래신청)를 먼저 신청합니다. 데이터 가져오기 단계에서 필요합니다.",
+      "연결하기 양식에 앱키, 앱시크릿, 계좌번호 앞 8자리와 뒤 2자리를 넣고 연결 테스트를 누릅니다."
+    ],
+    notes: [
+      "접근토큰은 24시간 유효합니다. 6시간 안에 다시 요청하면 기존 토큰을 돌려주고, 발급할 때 알림톡이 갈 수 있습니다(공식 샘플 주석). 이 앱은 토큰을 메모리에 두고 만료 전까지 다시 씁니다.",
+      "토큰 발급(/oauth2/tokenP)은 1분당 1회 제한(EGW00133)에 걸릴 수 있으므로 짧은 시간에 반복 재발급하지 마세요. 모의 REST 호출은 초당 1건으로 제한됩니다.",
+      "최근 1년간 이용 실적이 없으면 해지 사유가 됩니다.",
+      "앱키·시크릿은 제3자에게 빌려주거나 알려 주면 안 됩니다(이용약관 제5조).",
+      "이용료 부과 여부와 ISA 계좌 지원은 미확인입니다."
+    ],
+    links: [
+      ["KIS Developers 포털", "https://apiportal.koreainvestment.com/intro"],
+      ["API 문서", "https://apiportal.koreainvestment.com/apiservice"],
+      ["API 호출 유량 안내", "https://apiportal.koreainvestment.com/community/10000000-0000-0011-0000-000000000001/post/d0d1a83f-6f8d-4437-9700-6d26702fd989"],
+      ["공식 샘플 코드 (GitHub)", "https://github.com/koreainvestment/open-trading-api"]
+    ]
+  },
+  {
+    id: "kiwoom", name: "키움증권", service: "키움 REST API",
+    needs: "앱키 · 시크릿키 · 공인 IP 등록",
+    testSummary: "접근토큰 발급(au10001)만",
+    fields: [keyField("앱키"), secretField("시크릿키")],
+    environmentHint: "모의는 키움 홈페이지에서 별도 신청하고 모의 전용 앱키를 씁니다(mockapi.kiwoom.com).",
+    steps: [
+      "키움증권 계좌를 준비합니다.",
+      "키움 REST API 포털에서 API 사용신청을 합니다. 고객 이용약관과 개인(신용)정보 동의를 거칩니다.",
+      "실전(운영) 환경에서 이 앱을 실행할 PC의 공인 IP를 등록합니다. 실전은 등록한 IP에서만 인증되며 최대 10개까지 등록할 수 있습니다. (모의투자는 키움 홈페이지에서 별도 신청 후 모의 전용 앱키를 씁니다.)",
+      "사용할 계좌를 등록합니다. SMS 인증을 거치며 실전·모의 각각 20개까지 등록할 수 있습니다.",
+      "앱키와 시크릿키 파일을 내려받습니다. 다운로드는 1회만 가능하므로 파일을 안전한 곳에 보관하세요.",
+      "연결하기 양식에 앱키, 시크릿키, 환경을 넣고 연결 테스트를 누릅니다."
+    ],
+    notes: [
+      "실전 환경에서는 공인 IP가 바뀌는 가정용 회선일 경우 IP가 바뀔 때마다 포털에서 다시 등록해야 합니다. 미등록 IP에서는 실전 연결 테스트가 실패합니다.",
+      "접근토큰은 24시간 유효합니다. 이 앱은 토큰을 메모리에 두고 만료 전까지 다시 씁니다.",
+      "잔고·거래내역 API 다수는 초당 1회로 제한됩니다. 해외주식은 미국주식만 지원합니다.",
+      "국내 모의는 KRX만, 미국 모의는 NYSE·NASDAQ·AMEX 종목만 지원합니다.",
+      "이 화면은 REST API용입니다. 구형 OpenAPI+(OCX)는 지원하지 않습니다.",
+      "자동 해지 조건, 이용료, 약관 원문(개인 이용 한정 여부)은 미확인입니다."
+    ],
+    links: [
+      ["서비스 이용안내", "https://openapi.kiwoom.com/intro/serviceInfo"],
+      ["모의투자 이용안내", "https://openapi.kiwoom.com/intro/mockInvestInfo"],
+      ["API 가이드", "https://openapi.kiwoom.com/guide/apiguide"]
+    ]
+  },
+  {
+    id: "nh", name: "NH투자증권 나무", service: "Namuh PLUG (REST)",
+    needs: "앱키 · 앱시크릿",
+    testSummary: "접근토큰 발급만 (운영 서버)",
+    fields: [keyField("앱키"), secretField("앱시크릿")],
+    environmentHint: "토큰은 환경과 관계없이 운영 서버에서 발급합니다. 모의 전용 계좌(acct_type 03)는 데이터 가져오기 단계에서 씁니다.",
+    steps: [
+      "나무증권(Namuh) 계좌와 나무증권 MTS를 준비합니다. 포털 로그인은 MTS QR 또는 인증서로 합니다. (NH투자증권 N2/구 QV 계좌는 별도 n2plug.com 대상이며 이 화면은 나무 계좌 전용입니다.)",
+      "Namuh PLUG 포털에서 API 사용신청을 하고 약관과 사용자 준수사항에 동의합니다.",
+      "앱키와 앱시크릿을 발급받습니다. 앱키는 고객번호당 1개이며, 계좌가 여러 개여도 하나로 씁니다.",
+      "모의투자는 모의 전용 계좌(acct_type 03)로 moapi.nhplug.com에서 호출합니다. 국내채권은 모의를 제공하지 않습니다.",
+      "연결하기 양식에 앱키와 앱시크릿을 넣고 연결 테스트를 누릅니다."
+    ],
+    notes: [
+      "접근토큰은 24시간 유효합니다. 재발급하면 보안 알림이 가므로, 이 앱은 토큰을 메모리에 두고 만료 전에는 다시 요청하지 않습니다. 서버를 다시 시작하면 새로 발급하므로 알림이 갈 수 있습니다.",
+      "3개월 동안 거래가 없으면 다음 달 첫 영업일에 자동 해지되며, 모의 서버로만 로그인해도 해지될 수 있습니다.",
+      "본인 투자 목적에 한해 쓸 수 있고, 제3자 제공과 상업적 이용은 금지됩니다.",
+      "REST 호출은 초당 최대 5건입니다.",
+      "이용료, 연금저축·IRP·ISA 계좌 조회 가능 여부는 미확인입니다."
+    ],
+    links: [
+      ["서비스 소개", "https://www.nhplug.com/about-openapi"],
+      ["서비스 이용안내·FAQ", "https://www.nhplug.com/howto-use"],
+      ["API 신청", "https://www.nhplug.com/apply"],
+      ["공식 문서 인덱스", "https://www.nhplug.com/llms.txt"]
+    ]
+  }
+];
+const byId = Object.fromEntries(BROKERS.map(b => [b.id, b]));
+export const ENVIRONMENTS = { real: "실전", mock: "모의" };
+
+export function tokenRequest(broker, environment, creds) {
+  const base = BASE[broker][environment];
+  if (broker === "kis") return { url: `${base}/oauth2/tokenP`, init: { method: "POST", headers: { "Content-Type": "application/json; charset=utf-8" }, body: JSON.stringify({ grant_type: "client_credentials", appkey: creds.appKey, appsecret: creds.appSecret }) } };
+  if (broker === "kiwoom") return { url: `${base}/oauth2/token`, init: { method: "POST", headers: { "Content-Type": "application/json;charset=UTF-8" }, body: JSON.stringify({ grant_type: "client_credentials", appkey: creds.appKey, secretkey: creds.appSecret }) } };
+  const query = new URLSearchParams({ appkey: creds.appKey, appsecretkey: creds.appSecret, grant_type: "client_credentials", scope: "oob" });
+  return { url: `${base}/oauth2/token?${query}`, init: { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" } } };
+}
+
+// KIS 주식잔고조회: GET, 실전 TTTC8434R / 모의 VTTC8434R (공식 샘플 inquire_balance.py)
+export function kisBalanceRequest(environment, creds, token) {
+  const query = new URLSearchParams({ CANO: creds.cano, ACNT_PRDT_CD: creds.productCode, AFHR_FLPR_YN: "N", OFL_YN: "", INQR_DVSN: "02", UNPR_DVSN: "01", FUND_STTL_ICLD_YN: "N", FNCG_AMT_AUTO_RDPT_YN: "N", PRCS_DVSN: "00", CTX_AREA_FK100: "", CTX_AREA_NK100: "" });
+  return { url: `${BASE.kis[environment]}/uapi/domestic-stock/v1/trading/inquire-balance?${query}`, init: { method: "GET", headers: { "Content-Type": "application/json; charset=utf-8", authorization: `Bearer ${token}`, appkey: creds.appKey, appsecret: creds.appSecret, tr_id: environment === "real" ? "TTTC8434R" : "VTTC8434R", custtype: "P" } } };
+}
+
+const kstTime = digits => {
+  const d = String(digits ?? "").replace(/\D/g, "");
+  return d.length === 14 ? Date.parse(`${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}T${d.slice(8, 10)}:${d.slice(10, 12)}:${d.slice(12, 14)}+09:00`) : NaN;
+};
+export function parseToken(broker, body, now) {
+  const token = broker === "kiwoom" ? (body?.return_code === 0 ? body.token : null) : body?.access_token;
+  if (typeof token !== "string" || !token) return null;
+  let expiresAt = broker === "kis" ? kstTime(body.access_token_token_expired) : broker === "kiwoom" ? kstTime(body.expires_dt) : NaN;
+  if (!Number.isFinite(expiresAt)) expiresAt = now + (Number(body.expires_in) > 0 ? Number(body.expires_in) : 86400) * 1000;
+  return { token, expiresAt };
+}
+
+class BrokerError extends Error {}
+const won = v => `${Number(v).toLocaleString("ko-KR")}원`;
+const hostOf = url => new URL(url).host;
+function describe(status, body, text) {
+  const parts = [`HTTP ${status}`];
+  for (const k of ["error_code", "error", "msg_cd", "rt_cd", "return_code", "rsp_cd"]) if (body?.[k] !== undefined && body[k] !== "" && typeof body[k] !== "object") parts.push(`${k} ${body[k]}`);
+  const message = body?.error_description ?? body?.msg1 ?? body?.return_msg ?? body?.rsp_msg ?? body?.message;
+  if (message) parts.push(String(message));
+  else if (!body && text.trim()) parts.push(text.trim().slice(0, 300));
+  return parts.join(" · ");
+}
+
+export function maskAccount(cano, productCode) { return cano ? `****${cano.slice(-4)}-${productCode}` : null; }
+
+export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secrets = Bun.secrets, now = () => Date.now() }) {
+  const tokens = new Map();
+  const busy = new Set();
+  const rowOf = id => db.query("SELECT * FROM broker_connections WHERE broker=?").get(id);
+  const connection = row => row ? { status: row.status, environment: row.environment, environmentLabel: ENVIRONMENTS[row.environment], accountMasked: row.accountMasked, checkedAt: row.checkedAt, message: row.message } : { status: "none" };
+  const tokenKey = (id, environment, creds) => `${id}:${id === "nh" ? "real" : environment}:${creds.appKey}`;
+  const scrub = (text, creds) => [creds.appKey, creds.appSecret, creds.cano, ...[...tokens.values()].map(t => t.token)]
+    .filter(v => typeof v === "string" && v.length >= 4)
+    .flatMap(v => [v, encodeURIComponent(v)])
+    .reduce((s, v) => s.split(v).join("***"), String(text));
+
+  async function call({ url, init }, label) {
+    let response;
+    try { response = await fetchImpl(url, { ...init, signal: AbortSignal.timeout(TIMEOUT_MS) }); }
+    catch (e) { throw new BrokerError(`${label} 실패 · ${hostOf(url)} ${e.name === "TimeoutError" ? `응답 없음 (${TIMEOUT_MS / 1000}초)` : `연결 오류: ${e.message}`}`); }
+    const text = await response.text();
+    let body = null;
+    try { body = JSON.parse(text); } catch {}
+    return { response, body, text };
+  }
+
+  async function token(id, environment, creds, steps) {
+    const key = tokenKey(id, environment, creds), cached = tokens.get(key);
+    if (cached && cached.expiresAt - now() > REUSE_MARGIN_MS) {
+      steps.push({ label: "접근토큰", detail: "메모리에 있는 토큰을 다시 사용", expiresAt: cached.expiresAt, reused: true });
+      return cached.token;
+    }
+    const { response, body, text } = await call(tokenRequest(id, environment, creds), "접근토큰 발급");
+    const issued = response.ok ? parseToken(id, body, now()) : null;
+    if (!issued) throw new BrokerError(`접근토큰 발급 실패 · ${describe(response.status, body, text)}`);
+    tokens.set(key, issued);
+    steps.push({ label: "접근토큰 발급", detail: "성공", expiresAt: issued.expiresAt, reused: false });
+    return issued.token;
+  }
+
+  async function verify(id, environment, creds) {
+    const steps = [];
+    const accessToken = await token(id, environment, creds, steps);
+    if (id === "kis") {
+      const { response, body, text } = await call(kisBalanceRequest(environment, creds, accessToken), "주식잔고조회");
+      if (response.status === 401) tokens.delete(tokenKey(id, environment, creds));
+      if (!response.ok || body?.rt_cd !== "0") throw new BrokerError(`주식잔고조회 실패 · ${describe(response.status, body, text)}`);
+      const rows = Array.isArray(body.output1) ? body.output1.filter(r => Number(r.hldg_qty) > 0) : [];
+      const sum = Array.isArray(body.output2) ? body.output2[0] : body.output2;
+      const parts = [`보유 ${rows.length}종목${["M", "F"].includes(response.headers.get("tr_cont")) ? " (첫 페이지, 다음 페이지 있음)" : ""}`];
+      if (sum?.dnca_tot_amt !== undefined) parts.push(`예수금총금액 ${won(sum.dnca_tot_amt)}`);
+      if (sum?.tot_evlu_amt !== undefined) parts.push(`총평가금액 ${won(sum.tot_evlu_amt)}`);
+      steps.push({ label: "주식잔고조회", detail: parts.join(" · ") });
+    }
+    return steps;
+  }
+
+  async function guarded(id, task) {
+    if (!byId[id]) throw new Error("지원하지 않는 증권사입니다.");
+    if (busy.has(id)) throw new Error("이미 연결을 확인하고 있습니다. 결과를 기다려 주세요.");
+    busy.add(id);
+    try { return await task(byId[id]); } finally { busy.delete(id); }
+  }
+  const stamp = () => new Date(now()).toISOString();
+  const saveRow = (id, environment, accountMasked, status, message) => db.query(`INSERT INTO broker_connections(broker,environment,accountMasked,status,checkedAt,message) VALUES(?,?,?,?,?,?)
+    ON CONFLICT(broker) DO UPDATE SET environment=excluded.environment,accountMasked=excluded.accountMasked,status=excluded.status,checkedAt=excluded.checkedAt,message=excluded.message`).run(id, environment, accountMasked, status, stamp(), message);
+
+  function readInput(broker, raw) {
+    if (!raw || typeof raw !== "object") throw new Error("입력값을 확인하세요.");
+    const environment = raw.environment;
+    if (!ENVIRONMENTS[environment]) throw new Error("환경(실전/모의)을 선택하세요.");
+    const creds = {};
+    for (const field of broker.fields) {
+      const value = typeof raw[field.name] === "string" ? raw[field.name].trim() : "";
+      if (!value || value.length > 512 || /\s/.test(value)) throw new Error(`${field.label}: 공백 없이 입력하세요.`);
+      if (field.pattern && !new RegExp(`^${field.pattern}$`).test(value)) throw new Error(`${field.label}: 숫자 ${field.pattern.match(/\d+/)[0]}자리로 입력하세요.`);
+      creds[field.name] = value;
+    }
+    return { environment, creds };
+  }
+
+  return {
+    list() {
+      return { brokers: BROKERS.map(b => ({ ...b, connection: connection(rowOf(b.id)) })), environments: ENVIRONMENTS };
+    },
+    test(id, raw) {
+      return guarded(id, async broker => {
+        const { environment, creds } = readInput(broker, raw);
+        let steps;
+        try { steps = await verify(id, environment, creds); }
+        catch (e) { throw new Error(scrub(e.message, creds)); }
+        try { await secrets.set({ service: SERVICE, name: `broker:${id}`, value: JSON.stringify(creds) }); }
+        catch (e) { throw new Error(scrub(`연결은 확인했지만 키를 자격 증명 관리자에 저장하지 못했습니다 · ${e.message}`, creds)); }
+        for (const key of tokens.keys()) if (key.startsWith(`${id}:`) && key !== tokenKey(id, environment, creds)) tokens.delete(key);
+        saveRow(id, environment, maskAccount(creds.cano, creds.productCode), "connected", null);
+        return { connection: connection(rowOf(id)), steps };
+      });
+    },
+    check(id) {
+      return guarded(id, async () => {
+        const row = rowOf(id);
+        if (!row) throw new Error("저장된 연결이 없습니다. 연결하기로 먼저 연결하세요.");
+        let creds;
+        try { creds = JSON.parse(await secrets.get({ service: SERVICE, name: `broker:${id}` }) ?? "null"); }
+        catch (e) { throw new Error(`자격 증명 관리자를 읽지 못했습니다 · ${e.message}`); }
+        if (!creds) {
+          saveRow(id, row.environment, row.accountMasked, "error", "자격 증명 관리자에 저장된 키가 없습니다. 키 변경으로 다시 연결하세요.");
+          throw new Error(rowOf(id).message);
+        }
+        try {
+          const steps = await verify(id, row.environment, creds);
+          saveRow(id, row.environment, row.accountMasked, "connected", null);
+          return { connection: connection(rowOf(id)), steps };
+        } catch (e) {
+          const message = scrub(e.message, creds);
+          saveRow(id, row.environment, row.accountMasked, "error", message);
+          throw new Error(message);
+        }
+      });
+    },
+    disconnect(id) {
+      return guarded(id, async () => {
+        try { await secrets.delete({ service: SERVICE, name: `broker:${id}` }); }
+        catch (e) { throw new Error(`자격 증명 관리자에서 키를 지우지 못했습니다 · ${e.message}`); }
+        for (const key of tokens.keys()) if (key.startsWith(`${id}:`)) tokens.delete(key);
+        db.query("DELETE FROM broker_connections WHERE broker=?").run(id);
+        return { connection: connection(null) };
+      });
+    }
+  };
+}
