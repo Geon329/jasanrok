@@ -93,7 +93,7 @@ if (mobileTabbar) {
 /* State */
 let settings = null, settingsError = "", settingsSeq = 0;
 const checkResults = {};
-let data, loading = false, syncingAll = false, syncingTrades = false, autoSyncTimer = null, initialAutoSynced = false, route = "dashboard", lastRenderedRoute = "", range = "6M", trendMobileMetric = "value", allocationMode = "broker", holdingsSort = "default", dividendMode = "net", dividendYear = "2026", mobileFiltersOpen = false, preview = null, csvText = "";
+let data, loading = false, syncingAll = false, syncingTrades = false, syncingDividends = false, autoSyncTimer = null, initialAutoSynced = false, route = "dashboard", lastRenderedRoute = "", range = "6M", trendMobileMetric = "value", allocationMode = "broker", holdingsSort = "default", dividendMode = "net", dividendYear = "2026", mobileFiltersOpen = false, preview = null, csvText = "";
 const filters = { broker: "", account: "", instrument: "", side: "", from: "", to: "" };
 const content = $("#content"), editor = $("#editor");
 const shortTime = value => {
@@ -157,6 +157,36 @@ async function runSyncTrades() {
   } finally {
     syncingTrades = false;
     syncTradesButtonsState();
+  }
+}
+function syncDividendsButtonsState() {
+  for (const btn of $$("[data-sync-dividends]")) {
+    btn.disabled = syncingDividends || !(data?.connectedBrokers > 0);
+    btn.classList.toggle("is-spinning", syncingDividends);
+    const span = btn.querySelector("span");
+    if (span) span.textContent = syncingDividends ? "조회 중..." : (btn.dataset.syncDividendsLabel || "배당내역 가져오기");
+  }
+}
+async function runSyncDividends() {
+  if (syncingDividends || window.__DEMO_API__ || !(data?.connectedBrokers > 0)) return;
+  syncingDividends = true;
+  syncDividendsButtonsState();
+  try {
+    const res = await api("settings/sync-dividends", { method: "POST", body: "{}", timeout: 30000 });
+    await load();
+    const okList = res.results.filter(r => r.ok);
+    const notes = okList.filter(r => r.note).map(r => r.note);
+    if (res.totalInserted > 0) {
+      announce(`배당 ${res.totalInserted}건 (세후 ${won(res.totalNetKrw)})을 배당 탭에 자동 기록했습니다.`);
+    } else {
+      const fetched = okList.reduce((s, r) => s + (r.fetched || 0), 0);
+      announce(fetched > 0 ? `조회된 배당 ${fetched}건이 이미 모두 기록되어 있습니다.` : (notes[0] || `최근 ${data.dividendSyncDays || 365}일간 조회된 배당 내역이 없습니다.`));
+    }
+  } catch (err) {
+    announce(`배당 가져오기 실패: ${err.message}`);
+  } finally {
+    syncingDividends = false;
+    syncDividendsButtonsState();
   }
 }
 function scheduleAutoSync() {
@@ -942,7 +972,11 @@ function dividendPage() {
   const monthlyAvg = total / avgMonths;
   const modeLabel = dividendMode === "net" ? "세후" : "세전";
 
-  return pageHead("배당", "지급일 환율로 환산한 연도·월별 배당 기록입니다.", addButton("dividends")) +
+  const divAction = !window.__DEMO_API__ && data.connectedBrokers > 0
+    ? `<div class="head-actions"><button type="button" class="button sync-now-btn${syncingDividends ? " is-spinning" : ""}" data-sync-dividends data-sync-dividends-label="배당 동기화"${syncingDividends ? " disabled" : ""}>${icon("refresh")}<span>${syncingDividends ? "조회 중..." : "배당 동기화"}</span></button>${addButton("dividends")}</div>`
+    : addButton("dividends");
+
+  return pageHead("배당", "지급일 환율로 환산한 연도·월별 배당 기록입니다.", divAction) +
     `<section class="panel">
       <div class="section-head dividend-head">
         <h2>월별 수령액</h2>
@@ -1170,15 +1204,21 @@ function settingsPage() {
   const autoMin = Number(data?.autoSyncMinutes ?? 5);
   const autoTrade = data?.autoTradeSync !== false;
   const tradeDays = Number(data?.tradeSyncDays ?? 30);
+  const autoDiv = data?.autoDividendSync !== false;
+  const divDays = Number(data?.dividendSyncDays ?? 365);
   const execs = data?.apiExecutions || [];
   const buys = execs.filter(x => x.side === "buy").length;
   const sells = execs.filter(x => x.side === "sell").length;
+  const divCount = data?.dividends?.length || 0;
+  const divNetKrw = data?.summary?.dividendNetKrw || 0;
   const lastTxt = data?.syncedAt ? `최근 동기화 ${timeText(data.syncedAt)}` : "아직 동기화 기록 없음";
   const tradeLastTxt = data?.tradeSyncedAt ? `최근 확인 ${timeText(data.tradeSyncedAt)}` : "아직 조회 기록 없음";
+  const divLastTxt = data?.dividendSyncedAt ? `최근 확인 ${timeText(data.dividendSyncedAt)}` : "아직 조회 기록 없음";
   const canSync = !window.__DEMO_API__ && (data?.connectedBrokers > 0);
   const autoOpts = [[0, "끄기 (수동)"], [1, "1분마다"], [5, "5분마다 (권장)"], [15, "15분마다"], [30, "30분마다"]];
   const dayOpts = [[7, "최근 7일"], [30, "최근 30일"], [90, "최근 90일"]];
-  return pageHead("설정", "증권사 Open API 연결, 자동 잔고 동기화, 매수 / 매도 자동 기록을 관리합니다.") +
+  const divDayOpts = [[90, "최근 90일"], [180, "최근 180일"], [365, "최근 1년"]];
+  return pageHead("설정", "증권사 Open API 연결, 자동 잔고 동기화, 매수/매도 및 배당 자동 기록을 관리합니다.") +
     `<div class="notice">조회 전용 연결이며 주문 기능은 없습니다. 키와 계좌번호는 Windows 자격 증명 관리자에만 저장합니다. 연결 후 <strong>잔고 데이터 가져오기</strong>를 한 번 실행하면 이후 대시보드에서 자동·원클릭 갱신됩니다.</div>
     <h2 class="settings-subheading">자동 잔고 동기화</h2>
     <section class="panel autosync-bar" aria-label="자동 잔고 동기화">
@@ -1207,6 +1247,23 @@ function settingsPage() {
         <label class="visually-hidden" for="trade-sync-days">조회 기간</label>
         <select id="trade-sync-days"${window.__DEMO_API__ ? " disabled" : ""}>${dayOpts.map(([v, l]) => `<option value="${v}"${v === tradeDays ? " selected" : ""}>${l}</option>`).join("")}</select>
         <button type="button" class="button sync-now-btn${syncingTrades ? " is-spinning" : ""}" data-sync-trades data-sync-trades-label="체결내역 가져오기"${!canSync || syncingTrades ? " disabled" : ""}>${icon("refresh")}<span>${syncingTrades ? "기록 중..." : "체결내역 가져오기"}</span></button>
+      </div>
+    </section>
+    <h2 class="settings-subheading">배당금 자동 기록</h2>
+    <section class="panel autosync-bar" aria-label="배당금 자동 기록">
+      <div class="autosync-info">
+        <h3>배당 · ETF 분배금 자동 수집 <span class="count-chip">${divCount}건 · 세후 ${won(divNetKrw)}</span></h3>
+        <p class="small muted">한국투자(국내)·토스(국내+미국)·NH(국내) 배당금을 중복 없이 배당 탭에 기록합니다. · ${html(divLastTxt)}</p>
+      </div>
+      <div class="autosync-controls">
+        <label class="visually-hidden" for="div-sync-enabled">배당금 자동 기록 사용</label>
+        <select id="div-sync-enabled"${window.__DEMO_API__ ? " disabled" : ""}>
+          <option value="1"${autoDiv ? " selected" : ""}>자동 기록 켜기</option>
+          <option value="0"${!autoDiv ? " selected" : ""}>끄기 (수동)</option>
+        </select>
+        <label class="visually-hidden" for="div-sync-days">배당 조회 기간</label>
+        <select id="div-sync-days"${window.__DEMO_API__ ? " disabled" : ""}>${divDayOpts.map(([v, l]) => `<option value="${v}"${v === divDays ? " selected" : ""}>${l}</option>`).join("")}</select>
+        <button type="button" class="button sync-now-btn${syncingDividends ? " is-spinning" : ""}" data-sync-dividends data-sync-dividends-label="배당내역 가져오기"${!canSync || syncingDividends ? " disabled" : ""}>${icon("refresh")}<span>${syncingDividends ? "조회 중..." : "배당내역 가져오기"}</span></button>
       </div>
     </section>
     <h2 class="settings-subheading">증권사 API 연결</h2>
@@ -1452,6 +1509,20 @@ function wirePage() {
   };
   $("#trade-sync-enabled")?.addEventListener("change", saveTradeSync);
   $("#trade-sync-days")?.addEventListener("change", saveTradeSync);
+  const saveDivSync = async () => {
+    const enabled = $("#div-sync-enabled")?.value === "1";
+    const days = Number($("#div-sync-days")?.value || 365);
+    try {
+      await api("settings/dividend-sync", { method: "POST", body: JSON.stringify({ enabled, days }) });
+      data.autoDividendSync = enabled;
+      data.dividendSyncDays = days;
+      announce(enabled ? `배당금 자동 기록을 켰습니다 (최근 ${days}일).` : "배당금 자동 기록을 껐습니다.");
+    } catch (err) {
+      announce(`배당 자동 기록 설정 실패: ${err.message}`);
+    }
+  };
+  $("#div-sync-enabled")?.addEventListener("change", saveDivSync);
+  $("#div-sync-days")?.addEventListener("change", saveDivSync);
 }
 
 content.addEventListener("click", e => {
@@ -1459,6 +1530,7 @@ content.addEventListener("click", e => {
   if (!target) return;
   if ("syncAll" in target.dataset) { runSyncAll({ silent: false }); return; }
   if ("syncTrades" in target.dataset) { runSyncTrades(); return; }
+  if ("syncDividends" in target.dataset) { runSyncDividends(); return; }
   if (target.dataset.connect || target.dataset.guide) openConnect(target.dataset.connect || target.dataset.guide, target.dataset.connect ? "form" : "guide");
   if (target.dataset.check) checkBroker(target.dataset.check, target);
   if (target.dataset.sync) {

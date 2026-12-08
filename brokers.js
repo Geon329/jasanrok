@@ -1,6 +1,6 @@
 // 증권사 Open API 연결: 토큰 발급과 조회 전용 잔고 동기화. 매매 기능은 넣지 않는다.
 // 앱키·시크릿·계좌번호 전체는 OS 자격 증명 저장소(Bun.secrets)에만, 토큰은 메모리에만 둔다.
-import { syncBrokerHoldings, getTradeSyncConfig, upsertBrokerExecutions } from "./db.js";
+import { syncBrokerHoldings, getTradeSyncConfig, upsertBrokerExecutions, getDividendSyncConfig, upsertBrokerDividends } from "./db.js";
 const SERVICE = "jasanrok";
 const TIMEOUT_MS = 10000;
 const REUSE_MARGIN_MS = 60000;
@@ -253,6 +253,51 @@ export function nhExecutionsRequest(environment, token, actNo, startYmd, endYmd)
 }
 export function tossTransactionsRequest(token, accountSeq, fromDate, toDate) {
   const query = new URLSearchParams({ transactionTypes: "BUY,SELL", from: fromDate, to: toDate, limit: "100" });
+  return {
+    url: `${BASE.toss.real}/api/v1/transactions?${query}`,
+    init: { method: "GET", headers: { Authorization: `Bearer ${token}`, "X-Tossinvest-Account": String(accountSeq) } }
+  };
+}
+
+// 배당/분배금 조회 요청 (조회 전용: KIS CTRGA011R, NH rightsHeld, 토스 DIVIDEND)
+export function kisPeriodRightsRequest(creds, token, startYmd, endYmd, fk100 = "", nk100 = "", trCont = "") {
+  const query = new URLSearchParams({
+    INQR_DVSN: "03",
+    CANO: creds.cano,
+    ACNT_PRDT_CD: creds.productCode,
+    INQR_STRT_DT: startYmd,
+    INQR_END_DT: endYmd,
+    CUST_RNCNO25: "",
+    HMID: "",
+    RGHT_TYPE_CD: "",
+    PDNO: "",
+    PRDT_TYPE_CD: "",
+    CTX_AREA_FK100: fk100,
+    CTX_AREA_NK100: nk100
+  });
+  const headers = {
+    "Content-Type": "application/json; charset=utf-8",
+    authorization: `Bearer ${token}`,
+    appkey: creds.appKey,
+    appsecret: creds.appSecret,
+    tr_id: "CTRGA011R",
+    custtype: "P"
+  };
+  if (trCont) headers.tr_cont = trCont;
+  return { url: `${BASE.kis.real}/uapi/domestic-stock/v1/trading/period-rights?${query}`, init: { method: "GET", headers } };
+}
+export function nhRightsHeldRequest(environment, token, actNo, startYmd) {
+  return {
+    url: `${NH_DATA_BASE[environment]}/krstock/inquiry/v1/rightsHeld`,
+    init: {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ Input_0: { sta_dt: startYmd, act_no: actNo, rit_tp_cd: "" } })
+    }
+  };
+}
+export function tossDividendsRequest(token, accountSeq, fromDate, toDate) {
+  const query = new URLSearchParams({ transactionTypes: "DIVIDEND", from: fromDate, to: toDate, limit: "100" });
   return {
     url: `${BASE.toss.real}/api/v1/transactions?${query}`,
     init: { method: "GET", headers: { Authorization: `Bearer ${token}`, "X-Tossinvest-Account": String(accountSeq) } }
@@ -603,14 +648,15 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
       const rows = db.query("SELECT broker FROM broker_connections WHERE status='connected'").all();
       if (!rows.length) throw new Error("연결된 증권사가 없습니다. 설정에서 먼저 증권사를 연결하세요.");
       const { autoTradeSync } = getTradeSyncConfig(db);
+      const { autoDividendSync } = getDividendSyncConfig(db);
       const results = [];
-      let totalSynced = 0, totalTradesInserted = 0;
+      let totalSynced = 0, totalTradesInserted = 0, totalDividendsInserted = 0;
       for (const r of rows) {
         const name = byId[r.broker]?.name || r.broker;
         try {
           const res = await serviceApi.sync(r.broker);
           totalSynced += res.sync.syncedCount;
-          let tradesInserted = 0;
+          let tradesInserted = 0, dividendsInserted = 0;
           if (autoTradeSync) {
             try {
               const tRes = await serviceApi.syncTrades(r.broker);
@@ -618,14 +664,21 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
               totalTradesInserted += tradesInserted;
             } catch {}
           }
-          results.push({ broker: r.broker, name, ok: true, syncedCount: res.sync.syncedCount, totalValueKrw: res.sync.totalValueKrw, tradesInserted });
+          if (autoDividendSync) {
+            try {
+              const dRes = await serviceApi.syncDividends(r.broker);
+              dividendsInserted = dRes.inserted || 0;
+              totalDividendsInserted += dividendsInserted;
+            } catch {}
+          }
+          results.push({ broker: r.broker, name, ok: true, syncedCount: res.sync.syncedCount, totalValueKrw: res.sync.totalValueKrw, tradesInserted, dividendsInserted });
         } catch (e) {
           results.push({ broker: r.broker, name, ok: false, error: e.message });
         }
       }
       const okCount = results.filter(r => r.ok).length;
       if (!okCount) throw new Error(results.map(r => `${r.name}: ${r.error}`).join(" / "));
-      return { ok: true, syncedAt: stamp(), okCount, totalBrokers: rows.length, totalSynced, totalTradesInserted, results };
+      return { ok: true, syncedAt: stamp(), okCount, totalBrokers: rows.length, totalSynced, totalTradesInserted, totalDividendsInserted, results };
     },
     syncTrades(id) {
       return guarded(id, async broker => {
@@ -823,6 +876,177 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
       const okCount = results.filter(r => r.ok).length;
       if (!okCount) throw new Error(results.map(r => `${r.name}: ${r.error}`).join(" / "));
       return { ok: true, syncedAt: stamp(), okCount, totalBrokers: rows.length, totalInserted, totalBuy, totalSell, results };
+    },
+    syncDividends(id) {
+      return guarded(id, async broker => {
+        const row = rowOf(id);
+        if (!row) throw new Error("저장된 연결이 없습니다. 먼저 연결하기를 완료하세요.");
+        if (id === "kiwoom") {
+          return { broker: id, brokerName: broker.name, inserted: 0, insertedNetKrw: 0, fetched: 0, unsupported: true, note: "키움 REST는 기간별 배당 전용 API를 지원하지 않아 수동 입력을 사용하세요.", syncedAt: stamp() };
+        }
+        if (id === "kis" && row.environment !== "real") {
+          return { broker: id, brokerName: broker.name, inserted: 0, insertedNetKrw: 0, fetched: 0, unsupported: true, note: "한투 기간별계좌권리현황조회(CTRGA011R)는 실전 환경에서만 지원됩니다.", syncedAt: stamp() };
+        }
+        let creds;
+        try { creds = JSON.parse(await secrets.get({ service: SERVICE, name: `broker:${id}` }) ?? "null"); }
+        catch (e) { throw new Error(`자격 증명 관리자를 읽지 못했습니다 · ${e.message}`); }
+        if (!creds) throw new Error("자격 증명 관리자에 저장된 키가 없습니다. 키 변경으로 다시 연결하세요.");
+        const { dividendSyncDays } = getDividendSyncConfig(db);
+        const endMs = now() + 9 * 3600 * 1000;
+        const startMs = endMs - (dividendSyncDays - 1) * 86400 * 1000;
+        const toIso = ms => new Date(ms).toISOString().slice(0, 10);
+        const startIso = toIso(startMs), endIso = toIso(endMs);
+        const startYmd = startIso.replaceAll("-", ""), endYmd = endIso.replaceAll("-", "");
+        const ymdToIso = s => { const d = String(s || "").replace(/\D/g, ""); return d.length >= 8 ? `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}` : ""; };
+        const steps = [];
+        try {
+          const accessToken = await token(id, row.environment, creds, steps);
+          const rows = [];
+          let accountLabel = `API ${ENVIRONMENTS[row.environment]}`;
+
+          if (id === "kis") {
+            accountLabel = `API ${ENVIRONMENTS[row.environment]} (${maskAccount(creds.cano, creds.productCode)})`;
+            let fk = "", nk = "", trCont = "";
+            for (let page = 0; page < 5; page++) {
+              const { response, body, text } = await call(kisPeriodRightsRequest(creds, accessToken, startYmd, endYmd, fk, nk, trCont), "기간별권리현황조회");
+              if (response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+              if (!response.ok || body?.rt_cd !== "0") throw new BrokerError(`배당 권리현황 조회 실패 · ${describe(response.status, body, text)}`);
+              const list = Array.isArray(body.output) ? body.output : Array.isArray(body.output1) ? body.output1 : [];
+              for (const r of list) {
+                const gross = Number(r.last_alct_amt);
+                const tax = Number(r.tax_amt) || 0;
+                const dt = ymdToIso(r.cash_dfrm_dt || r.bass_dt);
+                const symbol = String(r.shtn_pdno || r.pdno || "").trim().replace(/^A/, "");
+                if (gross > 0 && dt && symbol) {
+                  rows.push({
+                    externalId: `kis:${dt}:${r.rght_type_cd || ""}:${symbol}:${gross}:${tax}`,
+                    date: dt,
+                    symbol,
+                    name: String(r.prdt_name || symbol).trim(),
+                    gross,
+                    tax,
+                    currency: "KRW",
+                    fxRate: 1
+                  });
+                }
+              }
+              const nextCont = response.headers.get("tr_cont");
+              fk = String(body.ctx_area_fk100 || "").trim();
+              nk = String(body.ctx_area_nk100 || "").trim();
+              if (!["M", "F"].includes(nextCont) || (!fk && !nk)) break;
+              trCont = "N";
+            }
+          } else if (id === "nh") {
+            const acctRes = await call(nhAccountListRequest(row.environment, accessToken), "계좌목록조회");
+            if (acctRes.response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+            if (!acctRes.response.ok || !Array.isArray(acctRes.body?.Output_0)) {
+              throw new BrokerError(`계좌목록조회 실패 · ${describe(acctRes.response.status, acctRes.body, acctRes.text)}`);
+            }
+            const wantTypes = row.environment === "mock" ? ["03"] : ["01", "02"];
+            const chosen = acctRes.body.Output_0.find(a => wantTypes.includes(String(a.acct_type))) || acctRes.body.Output_0[0];
+            if (!chosen?.acct_no) throw new BrokerError("조회 가능한 NH 계좌를 찾지 못했습니다.");
+            const divRes = await call(nhRightsHeldRequest(row.environment, accessToken, chosen.acct_no, startYmd), "권리보유현황조회");
+            if (divRes.response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+            if (!divRes.response.ok) throw new BrokerError(`배당 권리현황 조회 실패 · ${describe(divRes.response.status, divRes.body, divRes.text)}`);
+            const maskedNh = chosen.acct_no.length >= 4 ? `****${chosen.acct_no.slice(-4)}` : "API";
+            accountLabel = `API ${ENVIRONMENTS[row.environment]} (${maskedNh})`;
+            const list = Array.isArray(divRes.body?.Output_1) ? divRes.body.Output_1 : [];
+            for (const r of list) {
+              const tp = String(r.rit_tp_cd || "");
+              const gross = Number(r.rit_aloc_amt);
+              const dt = ymdToIso(r.aloc_amt_pym_dt || r.bse_dt);
+              const symbol = String(r.iem_cd || "").trim().replace(/^A/, "");
+              if (["01", "07", "17"].includes(tp) && gross > 0 && dt && symbol) {
+                rows.push({
+                  externalId: `nh:${dt}:${tp}:${symbol}:${gross}`,
+                  date: dt,
+                  symbol,
+                  name: String(r.iem_nm || symbol).trim(),
+                  gross,
+                  tax: 0,
+                  currency: "KRW",
+                  fxRate: 1
+                });
+              }
+            }
+          } else if (id === "toss") {
+            const acctRes = await call(tossAccountsRequest(accessToken), "계좌 목록 조회");
+            if (acctRes.response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+            if (!acctRes.response.ok || !Array.isArray(acctRes.body?.result)) {
+              throw new BrokerError(`계좌 목록 조회 실패 · ${describe(acctRes.response.status, acctRes.body, acctRes.text)}`);
+            }
+            const chosen = acctRes.body.result.find(a => a.accountType === "BROKERAGE") || acctRes.body.result[0];
+            if (!chosen?.accountSeq) throw new BrokerError("조회 가능한 토스증권 계좌를 찾지 못했습니다.");
+            const txRes = await call(tossDividendsRequest(accessToken, chosen.accountSeq, startIso, endIso), "배당 내역 조회");
+            if (txRes.response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+            if (!txRes.response.ok || !txRes.body?.result) {
+              throw new BrokerError(`배당 내역 조회 실패 · ${describe(txRes.response.status, txRes.body, txRes.text)}`);
+            }
+            const maskedToss = chosen.accountNo ? `****${String(chosen.accountNo).slice(-4)}` : "API";
+            accountLabel = `API 실전 (${maskedToss})`;
+            const list = Array.isArray(txRes.body.result.transactions) ? txRes.body.result.transactions : [];
+            let fallbackUsd = null;
+            for (const r of list) {
+              if (r.isCancellation || r.transactionType !== "DIVIDEND") continue;
+              const gross = Number(r.amount);
+              const tax = Number(r.tax) || 0;
+              const dt = String(r.settlementDate || r.transactionTime || "").slice(0, 10);
+              const symbol = String(r.symbol || r.isinCode || "").trim();
+              if (gross > 0 && /^\d{4}-\d{2}-\d{2}$/.test(dt) && symbol) {
+                const currency = r.currency === "USD" || r.marketCountry === "US" ? "USD" : "KRW";
+                let fxRate = 1;
+                if (currency === "USD") {
+                  fxRate = Number(r.exchangeRate) || 0;
+                  if (!fxRate) {
+                    if (!fallbackUsd) fallbackUsd = (await liveUsdKrw()) || 1315;
+                    fxRate = fallbackUsd;
+                  }
+                }
+                rows.push({
+                  externalId: `toss:${r.transactionTime || dt}:${symbol}:${gross}:${tax}`,
+                  date: dt,
+                  symbol,
+                  name: String(r.name || symbol).trim(),
+                  gross,
+                  tax,
+                  currency,
+                  fxRate
+                });
+              }
+            }
+          }
+
+          return upsertBrokerDividends(db, {
+            broker: id,
+            brokerName: broker.name === "NH투자증권 나무" ? "NH 나무" : broker.name,
+            accountName: accountLabel,
+            rows,
+            syncedAt: stamp()
+          });
+        } catch (e) {
+          throw new Error(scrub(e.message, creds));
+        }
+      });
+    },
+    async syncDividendsAll() {
+      const rows = db.query("SELECT broker FROM broker_connections WHERE status='connected'").all();
+      if (!rows.length) throw new Error("연결된 증권사가 없습니다. 설정에서 먼저 증권사를 연결하세요.");
+      const results = [];
+      let totalInserted = 0, totalNetKrw = 0;
+      for (const r of rows) {
+        const name = byId[r.broker]?.name || r.broker;
+        try {
+          const res = await serviceApi.syncDividends(r.broker);
+          totalInserted += res.inserted || 0;
+          totalNetKrw += res.insertedNetKrw || 0;
+          results.push({ broker: r.broker, name, ok: true, ...res });
+        } catch (e) {
+          results.push({ broker: r.broker, name, ok: false, error: e.message });
+        }
+      }
+      const okCount = results.filter(r => r.ok).length;
+      if (!okCount) throw new Error(results.map(r => `${r.name}: ${r.error}`).join(" / "));
+      return { ok: true, syncedAt: stamp(), okCount, totalBrokers: rows.length, totalInserted, totalNetKrw, results };
     }
   };
   return serviceApi;

@@ -386,4 +386,76 @@ describe("설정 API", () => {
     expect(st.apiExecutions.some(e => e.symbol === "AAPL" && e.side === "buy")).toBe(true);
     expect(st.apiExecutions.some(e => e.symbol === "005930" && e.side === "sell")).toBe(true);
   });
+
+  test("배당금 자동 기록: 한투(CTRGA011R)·토스(KR+US)·NH(rightsHeld) 수집 및 중복 방지", async () => {
+    ctx = setup((url, init) => {
+      if (url.includes("koreainvestment.com") && url.includes("/oauth2/tokenP")) {
+        return json({ access_token: TOKEN, token_type: "Bearer", expires_in: 86400, access_token_token_expired: "2026-12-08 17:00:00" });
+      }
+      if (url.includes("koreainvestment.com") && url.includes("inquire-balance")) {
+        return json({ rt_cd: "0", msg_cd: "KIOK0510", msg1: "ok", output1: [{ pdno: "005930", prdt_name: "삼성전자", hldg_qty: "10", pchs_avg_pric: "60000", prpr: "70000" }], output2: [{ dnca_tot_amt: "0", tot_evlu_amt: "700000" }] });
+      }
+      if (url.includes("koreainvestment.com") && url.includes("period-rights")) {
+        expect(init.headers.tr_id).toBe("CTRGA011R");
+        return json({
+          rt_cd: "0", msg_cd: "KIOK0510", msg1: "ok",
+          output: [
+            { rght_type_cd: "01", bass_dt: "20261110", cash_dfrm_dt: "20261120", shtn_pdno: "A005930", prdt_name: "삼성전자", last_alct_amt: "10000", tax_amt: "1540" },
+            { rght_type_cd: "02", bass_dt: "20261110", cash_dfrm_dt: "", shtn_pdno: "000660", prdt_name: "SK하이닉스", last_alct_amt: "0", tax_amt: "0" }
+          ]
+        });
+      }
+      if (url === "https://openapi.tossinvest.com/oauth2/token") {
+        return json({ access_token: "toss_tok_div", token_type: "Bearer", expires_in: 86400 });
+      }
+      if (url === "https://openapi.tossinvest.com/api/v1/accounts") {
+        return json({ result: [{ accountNo: "11112222333", accountSeq: 5, accountType: "BROKERAGE" }] });
+      }
+      if (url.startsWith("https://openapi.tossinvest.com/api/v1/transactions")) {
+        return json({
+          result: {
+            transactions: [
+              { transactionType: "DIVIDEND", marketCountry: "US", currency: "USD", symbol: "SCHD", amount: "20", tax: "3", exchangeRate: "1300", settlementDate: "2026-11-25", transactionTime: "2026-11-25T06:30:00+09:00", isCancellation: false },
+              { transactionType: "DIVIDEND", marketCountry: "US", currency: "USD", symbol: "SCHD", amount: "5", tax: "0", exchangeRate: "1300", settlementDate: "2026-11-26", transactionTime: "2026-11-26T06:30:00+09:00", isCancellation: true }
+            ]
+          }
+        });
+      }
+      if (url.includes("nhplug.com") && url.includes("/oauth2/token")) {
+        return json({ access_token: "nh_tok_div", expires_in: 86400 });
+      }
+      if (url.includes("nhplug.com") && url.includes("/n2/acctinfo")) {
+        return json({ rsp_cd: "00000", Output_0: [{ acct_no: "8800555501", acct_type: "01" }] });
+      }
+      if (url.includes("nhplug.com") && url.includes("/krstock/inquiry/v1/rightsHeld")) {
+        return json({ rsp_cd: "00000", Output_1: [{ rit_tp_cd: "07", iem_cd: "458730", iem_nm: "TIGER 미국배당다우존스", aloc_amt_pym_dt: "20261202", rit_aloc_amt: "5000" }] });
+      }
+      return json({ error: `unexpected ${url}` }, 404);
+    });
+
+    // 배당 설정 저장 및 잘못된 기간 거부
+    expect((await ctx.send("/api/settings/dividend-sync", "POST", { enabled: true, days: 180 })).body).toEqual({ autoDividendSync: true, dividendSyncDays: 180 });
+    expect((await ctx.send("/api/settings/dividend-sync", "POST", { days: 10 })).status).toBe(400);
+
+    // 한투 실전 연결 & 잔고 동기화로 live 전환 (가짜 배당 제거)
+    await ctx.send("/api/settings/kis/test", "POST", { ...kisInput, environment: "real" });
+    await ctx.send("/api/settings/kis/sync", "POST", {});
+    await ctx.send("/api/settings/toss/test", "POST", { environment: "real", appKey: KEY, appSecret: SECRET });
+    await ctx.send("/api/settings/nh/test", "POST", { environment: "real", appKey: KEY, appSecret: SECRET });
+
+    const first = await ctx.send("/api/settings/sync-dividends", "POST", {});
+    expect(first.status).toBe(200);
+    expect(first.body.totalInserted).toBe(3);
+    // 한투 세후 8,460 + 토스 (20-3)*1300=22,100 + NH 5,000 = 35,560원
+    expect(first.body.totalNetKrw).toBe(35560);
+
+    // 재호출 시 중복 0건
+    const second = await ctx.send("/api/settings/sync-dividends", "POST", {});
+    expect(second.status).toBe(200);
+    expect(second.body.totalInserted).toBe(0);
+
+    const st = (await ctx.send("/api/state")).body;
+    expect(st.dividends).toHaveLength(3);
+    expect(st.summary.dividendNetKrw).toBe(35560);
+  });
 });

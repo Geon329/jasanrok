@@ -19,7 +19,8 @@ export function openDb(path = `${import.meta.dir}/data/assets.sqlite`) {
     CREATE TABLE IF NOT EXISTS broker_connections(broker TEXT PRIMARY KEY CHECK(broker IN ('kis','kiwoom','nh','toss')), environment TEXT NOT NULL CHECK(environment IN ('real','mock')), accountMasked TEXT, status TEXT NOT NULL CHECK(status IN ('connected','error')), checkedAt TEXT NOT NULL, message TEXT);
     CREATE TABLE IF NOT EXISTS app_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS api_executions(id INTEGER PRIMARY KEY AUTOINCREMENT, broker TEXT NOT NULL, brokerName TEXT NOT NULL, accountName TEXT NOT NULL, externalId TEXT NOT NULL, date TEXT NOT NULL, side TEXT NOT NULL CHECK(side IN ('buy','sell')), symbol TEXT NOT NULL, name TEXT NOT NULL, quantity REAL NOT NULL CHECK(quantity>0), price REAL NOT NULL CHECK(price>0), fee REAL NOT NULL DEFAULT 0, currency TEXT NOT NULL DEFAULT 'KRW', fxRate REAL NOT NULL DEFAULT 1, syncedAt TEXT NOT NULL, UNIQUE(broker, externalId));
-    CREATE INDEX IF NOT EXISTS api_executions_date ON api_executions(date DESC, id DESC);`);
+    CREATE INDEX IF NOT EXISTS api_executions_date ON api_executions(date DESC, id DESC);
+    CREATE TABLE IF NOT EXISTS api_dividend_keys(broker TEXT NOT NULL, externalId TEXT NOT NULL, dividendId INTEGER NOT NULL REFERENCES dividends(id) ON DELETE CASCADE, PRIMARY KEY(broker, externalId));`);
   const bcSchema = db.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='broker_connections'").get()?.sql || "";
   if (bcSchema && !bcSchema.includes("'toss'")) {
     db.transaction(() => {
@@ -38,6 +39,7 @@ function getMeta(db) {
   const map = Object.fromEntries(rows.map(r => [r.key, r.value]));
   const parsedMin = Number(map.autoSyncMinutes);
   const parsedDays = Number(map.tradeSyncDays);
+  const parsedDivDays = Number(map.dividendSyncDays);
   return {
     dataMode: map.dataMode || "fake",
     asOf: map.asOf || AS_OF,
@@ -45,7 +47,10 @@ function getMeta(db) {
     autoSyncMinutes: Number.isFinite(parsedMin) && [0, 1, 5, 15, 30].includes(parsedMin) ? parsedMin : 5,
     autoTradeSync: map.autoTradeSync === undefined ? true : map.autoTradeSync === "1",
     tradeSyncDays: Number.isFinite(parsedDays) && [7, 30, 90].includes(parsedDays) ? parsedDays : 30,
-    tradeSyncedAt: map.tradeSyncedAt || null
+    tradeSyncedAt: map.tradeSyncedAt || null,
+    autoDividendSync: map.autoDividendSync === undefined ? true : map.autoDividendSync === "1",
+    dividendSyncDays: Number.isFinite(parsedDivDays) && [90, 180, 365].includes(parsedDivDays) ? parsedDivDays : 365,
+    dividendSyncedAt: map.dividendSyncedAt || null
   };
 }
 
@@ -69,6 +74,19 @@ export function setTradeSyncConfig(db, { enabled, days }) {
   return { autoTradeSync: meta.autoTradeSync, tradeSyncDays: meta.tradeSyncDays };
 }
 
+export function setDividendSyncConfig(db, { enabled, days }) {
+  const updates = {};
+  if (enabled !== undefined) updates.autoDividendSync = enabled ? "1" : "0";
+  if (days !== undefined) {
+    const d = Number(days);
+    if (![90, 180, 365].includes(d)) throw new Error("배당 조회 기간은 90, 180, 365일 중 선택하세요.");
+    updates.dividendSyncDays = String(d);
+  }
+  if (Object.keys(updates).length) setMeta(db, updates);
+  const meta = getMeta(db);
+  return { autoDividendSync: meta.autoDividendSync, dividendSyncDays: meta.dividendSyncDays };
+}
+
 function setMeta(db, entries) {
   const stmt = db.query("INSERT INTO app_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value");
   for (const [k, v] of Object.entries(entries)) stmt.run(k, String(v));
@@ -82,7 +100,7 @@ function guessAssetClass(name, currency) {
 
 export function seed(db) {
   db.transaction(() => {
-    for (const table of ["trades", "dividends", "daily_prices", "fx_rates", "instruments", "accounts", "api_executions"]) db.run(`DELETE FROM ${table}`);
+    for (const table of ["api_dividend_keys", "trades", "dividends", "daily_prices", "fx_rates", "instruments", "accounts", "api_executions"]) db.run(`DELETE FROM ${table}`);
     db.run("DELETE FROM sqlite_sequence WHERE name IN ('trades','dividends','api_executions')");
     db.run("DELETE FROM app_meta");
     setMeta(db, { dataMode: "fake", asOf: AS_OF, syncedAt: "" });
@@ -188,7 +206,7 @@ export function state(db) {
   const latestFxRows = fxRates.filter(f=>f.date===asOf);
   const connectedBrokers = db.query("SELECT count(*) n FROM broker_connections WHERE status='connected'").get()?.n || 0;
   const apiExecutions = db.query("SELECT * FROM api_executions ORDER BY date DESC, id DESC LIMIT 500").all();
-  return {asOf,dataMode:meta.dataMode,syncedAt:meta.syncedAt,autoSyncMinutes:meta.autoSyncMinutes,autoTradeSync:meta.autoTradeSync,tradeSyncDays:meta.tradeSyncDays,tradeSyncedAt:meta.tradeSyncedAt,connectedBrokers,accounts,instruments,trades,dividends,holdings,summary,trend,bonds,apiExecutions,fxRates:latestFxRows.length?latestFxRows:[{currency:"USD",date:asOf,rate:1430}]};
+  return {asOf,dataMode:meta.dataMode,syncedAt:meta.syncedAt,autoSyncMinutes:meta.autoSyncMinutes,autoTradeSync:meta.autoTradeSync,tradeSyncDays:meta.tradeSyncDays,tradeSyncedAt:meta.tradeSyncedAt,autoDividendSync:meta.autoDividendSync,dividendSyncDays:meta.dividendSyncDays,dividendSyncedAt:meta.dividendSyncedAt,connectedBrokers,accounts,instruments,trades,dividends,holdings,summary,trend,bonds,apiExecutions,fxRates:latestFxRows.length?latestFxRows:[{currency:"USD",date:asOf,rate:1430}]};
 }
 
 const FIELD_LABELS = { accountId: "계좌", instrumentId: "종목", quantity: "수량", price: "단가", fee: "수수료", fxRate: "환율", gross: "세전 금액", tax: "세금" };
@@ -378,6 +396,51 @@ export function upsertBrokerExecutions(db, { broker, brokerName, accountName, ro
     setMeta(db, { tradeSyncedAt: stamp });
     const totalCount = db.query("SELECT count(*) n FROM api_executions WHERE broker=?").get(broker)?.n || 0;
     return { broker, brokerName, inserted, buyCount, sellCount, totalCount, fetched: rows.length, syncedAt: stamp };
+  })();
+}
+
+export function getDividendSyncConfig(db) {
+  const meta = getMeta(db);
+  return { autoDividendSync: meta.autoDividendSync, dividendSyncDays: meta.dividendSyncDays, dividendSyncedAt: meta.dividendSyncedAt };
+}
+
+export function upsertBrokerDividends(db, { broker, brokerName, accountName, rows, syncedAt }) {
+  return db.transaction(() => {
+    const stamp = syncedAt || new Date().toISOString();
+    let account = db.query("SELECT * FROM accounts WHERE broker=? AND name=?").get(brokerName, accountName);
+    if (!account) {
+      db.query("INSERT INTO accounts(broker, name) VALUES(?, ?)").run(brokerName, accountName);
+      account = db.query("SELECT * FROM accounts WHERE broker=? AND name=?").get(brokerName, accountName);
+    }
+    let inserted = 0, insertedNetKrw = 0;
+    for (const r of rows) {
+      const symbol = String(r.symbol || "").trim();
+      const name = String(r.name || symbol).trim();
+      const date = String(r.date || "").trim();
+      const gross = Number(r.gross);
+      const rawTax = Number(r.tax);
+      const tax = Number.isFinite(rawTax) && rawTax >= 0 ? Math.min(rawTax, gross) : 0;
+      const currency = r.currency === "USD" ? "USD" : "KRW";
+      const fxRate = currency === "KRW" ? 1 : (Number(r.fxRate) > 0 ? Number(r.fxRate) : 1315);
+      const externalId = String(r.externalId || `${date}:${symbol}:${gross}:${tax}`).trim();
+      if (!symbol || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(gross) || gross <= 0) continue;
+
+      const exists = db.query("SELECT dividendId FROM api_dividend_keys WHERE broker=? AND externalId=?").get(broker, externalId);
+      if (exists) continue;
+
+      let inst = db.query("SELECT * FROM instruments WHERE symbol=?").get(symbol);
+      if (!inst) {
+        db.query("INSERT INTO instruments(symbol, name, assetClass, currency) VALUES(?, ?, ?, ?)").run(symbol, name, guessAssetClass(name, currency), currency);
+        inst = db.query("SELECT * FROM instruments WHERE symbol=?").get(symbol);
+      }
+      const res = db.query("INSERT INTO dividends(accountId, instrumentId, date, gross, tax, fxRate) VALUES(?, ?, ?, ?, ?, ?)").run(account.id, inst.id, date, gross, tax, fxRate);
+      db.query("INSERT INTO api_dividend_keys(broker, externalId, dividendId) VALUES(?, ?, ?)").run(broker, externalId, res.lastInsertRowid);
+      inserted += 1;
+      insertedNetKrw += (gross - tax) * fxRate;
+    }
+    setMeta(db, { dividendSyncedAt: stamp });
+    const totalCount = db.query("SELECT count(*) n FROM dividends").get()?.n || 0;
+    return { broker, brokerName, inserted, insertedNetKrw, fetched: rows.length, totalCount, syncedAt: stamp };
   })();
 }
 
