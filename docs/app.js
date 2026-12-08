@@ -406,7 +406,9 @@ function dashboard() {
             </div>`;
           }).join("")}
         </div>
-        <p class="note">적용 환율 1 USD = ${num(usdRate, 2)}원 · 모든 평가금액은 원화(KRW)로 환산됩니다.</p>
+        <p class="note">${data.holdings.some(h => instrument(h.instrumentId)?.currency !== "KRW")
+          ? `적용 환율 1 USD = ${num(usdRate, 2)}원 · 모든 평가금액은 원화(KRW)로 환산됩니다.`
+          : `보유종목은 모두 원화(KRW) 자산입니다 · 참고 환율 1 USD = ${num(usdRate, 2)}원`}</p>
       </section>
     </div>
 

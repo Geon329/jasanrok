@@ -273,7 +273,7 @@ export function importCsv(db,csv) {
   })();
 }
 
-export function syncBrokerHoldings(db, { brokerName, accountName, items, asOf, syncedAt }) {
+export function syncBrokerHoldings(db, { brokerName, accountName, items, asOf, syncedAt, usdRate }) {
   return db.transaction(() => {
     const meta = getMeta(db);
     const prevAsOf = meta.asOf;
@@ -302,8 +302,14 @@ export function syncBrokerHoldings(db, { brokerName, accountName, items, asOf, s
     // Replace only this synced account's holdings baseline trades
     db.query("DELETE FROM trades WHERE accountId=?").run(account.id);
 
-    // Ensure USD fx rate exists for effectiveAsOf
-    db.query("INSERT OR IGNORE INTO fx_rates(currency, date, rate) VALUES('USD', ?, ?)").run(effectiveAsOf, 1430);
+    // Update or ensure USD fx rate for effectiveAsOf
+    const liveUsd = Number(usdRate) > 0 ? Number(usdRate) : null;
+    if (liveUsd) {
+      db.query("INSERT INTO fx_rates(currency, date, rate) VALUES('USD', ?, ?) ON CONFLICT(currency, date) DO UPDATE SET rate=excluded.rate").run(effectiveAsOf, liveUsd);
+    } else {
+      const prevFx = db.query("SELECT rate FROM fx_rates WHERE currency='USD' ORDER BY date DESC LIMIT 1").get();
+      db.query("INSERT OR IGNORE INTO fx_rates(currency, date, rate) VALUES('USD', ?, ?)").run(effectiveAsOf, prevFx?.rate || 1430);
+    }
 
     let syncedCount = 0;
     let totalValueKrw = 0;

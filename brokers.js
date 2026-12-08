@@ -288,6 +288,23 @@ export function maskAccount(cano, productCode) { return cano ? `****${cano.slice
 export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secrets = Bun.secrets, now = () => Date.now() }) {
   const tokens = new Map();
   const busy = new Set();
+  let cachedUsd = { rate: null, fetchedAt: 0 };
+  async function liveUsdKrw() {
+    if (cachedUsd.rate && now() - cachedUsd.fetchedAt < 10 * 60 * 1000) return cachedUsd.rate;
+    for (const url of ["https://open.er-api.com/v6/latest/USD", "https://api.frankfurter.app/latest?from=USD&to=KRW"]) {
+      try {
+        const r = await fetchImpl(url, { method: "GET", signal: AbortSignal.timeout(4000) });
+        if (!r.ok) continue;
+        const body = await r.json();
+        const rate = Number(body?.rates?.KRW);
+        if (Number.isFinite(rate) && rate > 500 && rate < 5000) {
+          cachedUsd = { rate: Math.round(rate * 100) / 100, fetchedAt: now() };
+          return cachedUsd.rate;
+        }
+      } catch {}
+    }
+    return null;
+  }
   const rowOf = id => db.query("SELECT * FROM broker_connections WHERE broker=?").get(id);
   const connection = row => row ? { status: row.status, environment: row.environment, environmentLabel: ENVIRONMENTS[row.environment], accountMasked: row.accountMasked, checkedAt: row.checkedAt, message: row.message } : { status: "none" };
   const tokenKey = (id, environment, creds) => `${id}:${id === "nh" ? "real" : environment}:${creds.appKey}`;
@@ -434,6 +451,7 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
           const accessToken = await token(id, row.environment, creds, steps);
           const items = [];
           let accountLabel = `API ${ENVIRONMENTS[row.environment]}`;
+          let syncedUsdRate = null;
 
           if (id === "kis") {
             accountLabel = `API ${ENVIRONMENTS[row.environment]} (${maskAccount(creds.cano, creds.productCode)})`;
@@ -529,14 +547,18 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
               throw new BrokerError(`보유 주식 조회 실패 · ${describe(holdRes.response.status, holdRes.body, holdRes.text)}`);
             }
             const rawItems = Array.isArray(holdRes.body.result.items) ? holdRes.body.result.items : [];
-            const hasUsd = rawItems.some(r => Number(r.quantity) > 0 && (r.currency === "USD" || r.marketCountry === "US"));
             let usdRate = 1430;
-            if (hasUsd) {
-              try {
-                const fxRes = await call(tossExchangeRateRequest(accessToken), "환율 조회");
-                const parsedRate = Number(fxRes.body?.result?.rate || fxRes.body?.result?.midRate);
-                if (fxRes.response.ok && parsedRate > 0) usdRate = parsedRate;
-              } catch {}
+            try {
+              const fxRes = await call(tossExchangeRateRequest(accessToken), "환율 조회");
+              const parsedRate = Number(fxRes.body?.result?.rate || fxRes.body?.result?.midRate);
+              if (fxRes.response.ok && parsedRate > 0) {
+                usdRate = parsedRate;
+                syncedUsdRate = parsedRate;
+              }
+            } catch {}
+            if (!syncedUsdRate) {
+              const pubFx = await liveUsdKrw();
+              if (pubFx) { usdRate = pubFx; syncedUsdRate = pubFx; }
             }
             const maskedToss = chosen.accountNo ? `****${String(chosen.accountNo).slice(-4)}` : "API";
             accountLabel = `API 실전 (${maskedToss})`;
@@ -558,13 +580,15 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
             }
           }
 
+          if (!syncedUsdRate) syncedUsdRate = await liveUsdKrw();
           const kstDate = new Date(now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
           const syncResult = syncBrokerHoldings(db, {
             brokerName: broker.name === "NH투자증권 나무" ? "NH 나무" : broker.name,
             accountName: accountLabel,
             items,
             asOf: kstDate,
-            syncedAt: stamp()
+            syncedAt: stamp(),
+            usdRate: syncedUsdRate
           });
           saveRow(id, row.environment, row.accountMasked, "connected", null);
           return { connection: connection(rowOf(id)), sync: syncResult, steps };
