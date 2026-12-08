@@ -92,7 +92,7 @@ if (mobileTabbar) {
 /* State */
 let settings = null, settingsError = "", settingsSeq = 0;
 const checkResults = {};
-let data, loading = false, route = "dashboard", lastRenderedRoute = "", range = "6M", allocationMode = "broker", holdingsSort = "default", dividendMode = "net", dividendYear = "2026", preview = null, csvText = "";
+let data, loading = false, route = "dashboard", lastRenderedRoute = "", range = "6M", trendMobileMetric = "value", allocationMode = "broker", holdingsSort = "default", dividendMode = "net", dividendYear = "2026", mobileFiltersOpen = false, preview = null, csvText = "";
 const filters = { broker: "", account: "", instrument: "", side: "", from: "", to: "" };
 const content = $("#content"), editor = $("#editor");
 
@@ -318,28 +318,28 @@ function dashboard() {
       <div class="holdings-mobile">
         ${sortedHoldings().map(h => {
           const i = instrument(h.instrumentId);
-          const qtyText = i.assetClass === "채권" ? `${num(h.quantity)}좌` : `${num(h.quantity, 2)}주`;
-          return `<article class="holding-card">
-            <div class="holding-card-head">
-              <div>
-                <strong>${html(i.name)}</strong>
-                <span class="secondary">${html(i.symbol)} · ${i.assetClass}</span>
+          const qtyText = i.assetClass === "채권" ? `${num(h.quantity)}좌` : `${num(h.quantity, h.quantity % 1 ? 2 : 0)}주`;
+          const avgText = i.currency === "KRW" ? `${num(h.averagePrice)}원` : `$${num(h.averagePrice, 2)}`;
+          const curText = i.currency === "KRW" ? `${num(h.currentPrice)}원` : `$${num(h.currentPrice, 2)}`;
+          const t = tone(h.unrealizedPnlKrw);
+          return `<details class="m-row">
+            <summary class="m-row-main">
+              <div class="m-row-left">
+                <strong class="m-name"><i class="asset-dot" style="background:${assetColorVar(i.assetClass)}"></i><span>${html(i.name)}</span></strong>
+                <span class="m-sub">${qtyText} · 평단 ${avgText}</span>
               </div>
-              <span class="pill">${i.currency}</span>
+              <div class="m-row-right">
+                <strong class="m-val">${won(h.valueKrw)}</strong>
+                <span class="m-sub ${t}">${signed(h.unrealizedPnlKrw)}원 (${signed(h.unrealizedReturnPct, 1)}%)</span>
+              </div>
+            </summary>
+            <div class="m-row-detail">
+              <div><span>현재가</span><strong>${curText}</strong></div>
+              <div><span>계좌</span><strong>${html(accountName(h.accountId))}</strong></div>
+              <div><span>누적 배당 (세후)</span><strong>${won(h.dividendNetKrw)}</strong></div>
+              ${i.currency !== "KRW" ? `<div><span>적용 환율</span><strong>1 USD = ${num(h.fxRate, 2)}원</strong></div>` : `<div><span>종목코드</span><strong>${html(i.symbol)} · ${i.assetClass}</strong></div>`}
             </div>
-            <p class="small muted" style="margin-top:4px">${html(accountName(h.accountId))}</p>
-            <dl>
-              ${[
-                ["수량", qtyText],
-                ["평가금", won(h.valueKrw)],
-                ["평단가", `${money(h.averagePrice, i.currency)} ${i.currency}`],
-                ["현재가", `${money(h.currentPrice, i.currency)} ${i.currency}`],
-                ["수익금 / 수익률", `<span class="${tone(h.unrealizedPnlKrw)}">${signed(h.unrealizedPnlKrw)}원<br>${signed(h.unrealizedReturnPct, 2)}%</span>`],
-                ["누적 배당 (세후)", won(h.dividendNetKrw)]
-              ].map(([label, value]) => `<div><dt>${label}</dt><dd>${value}</dd></div>`).join("")}
-            </dl>
-            ${i.currency !== "KRW" ? `<p class="note">적용 환율 1 USD = ${num(h.fxRate, 2)}원</p>` : ""}
-          </article>`;
+          </details>`;
         }).join("")}
       </div>
       <div class="table-foot">매수원가는 잔여 보유분의 수수료 포함 이동평균 원가입니다. 수익은 배당을 제외한 미실현 손익입니다.</div>
@@ -419,9 +419,20 @@ function holdingsTable() {
 }
 
 /* Trades */
+function activeFilterCount() {
+  return Object.values(filters).filter(Boolean).length;
+}
 function filterMarkup() {
   const options = (items, value) => items.map(([v, label]) => `<option value="${html(v)}"${String(v) === value ? " selected" : ""}>${html(label)}</option>`).join("");
-  return `<form class="filters" id="filters">
+  const count = activeFilterCount();
+  return `<div class="mobile-filter-bar">
+    <button type="button" class="button mobile-filter-toggle" id="toggle-mobile-filters" aria-expanded="${mobileFiltersOpen}">
+      <span>필터${count ? ` · ${count}개 적용` : ""}</span>
+      <span class="small muted">${mobileFiltersOpen ? "접기" : "열기"}</span>
+    </button>
+    ${count ? '<button type="button" class="button quiet" id="clear-filters-mobile">초기화</button>' : ""}
+  </div>
+  <form class="filters${mobileFiltersOpen ? " is-open" : ""}" id="filters">
     <div class="field"><label for="filter-broker">증권사</label><select id="filter-broker" name="broker"><option value="">전체 증권사</option>${options([...new Set(data.accounts.map(a => a.broker))].map(x => [x, x]), filters.broker)}</select></div>
     <div class="field"><label for="filter-account">계좌</label><select id="filter-account" name="account"><option value="">전체 계좌</option>${options(data.accounts.filter(a => !filters.broker || a.broker === filters.broker).map(a => [a.id, `${a.broker} · ${a.name}`]), filters.account)}</select></div>
     <div class="field"><label for="filter-instrument">종목</label><select id="filter-instrument" name="instrument"><option value="">전체 종목</option>${options(data.instruments.map(i => [i.id, i.name]), filters.instrument)}</select></div>
@@ -466,25 +477,28 @@ function tradeRows() {
       ${trades.length ? trades.map(t => {
         const i = instrument(t.instrumentId);
         const amountKrw = t.quantity * t.price * t.fxRate;
-        return `<article class="tx-card">
-          <div class="tx-top">
-            <div>
-              <strong>${html(i.name)}</strong>
-              <span class="secondary">${dateText(t.date)} · ${html(accountName(t.accountId))}</span>
+        const qtyText = `${num(t.quantity, t.quantity % 1 ? 2 : 0)}${i.assetClass === "채권" ? "좌" : "주"}`;
+        const priceText = i.currency === "KRW" ? `${num(t.price)}원` : `$${num(t.price, 2)}`;
+        return `<details class="m-row">
+          <summary class="m-row-main">
+            <div class="m-row-left">
+              <strong class="m-name"><span>${html(i.name)}</span></strong>
+              <span class="m-sub">${t.date.slice(2).replaceAll("-", ".")} · ${qtyText} · ${priceText}</span>
             </div>
-            <div class="tx-right">
-              <span class="side-pill ${t.side}">${t.side === "buy" ? "매수" : "매도"}</span>
-              <strong>${won(amountKrw)}</strong>
+            <div class="m-row-right">
+              <strong class="m-val ${t.side === "buy" ? "profit" : "loss"}">${t.side === "buy" ? "매수" : "매도"} ${won(amountKrw)}</strong>
+              <span class="m-sub">${html(accountName(t.accountId))}</span>
             </div>
-          </div>
-          <div class="tx-meta">
-            <span>${num(t.quantity, 2)}${i.assetClass === "채권" ? "좌" : "주"} × ${money(t.price, i.currency)} ${i.currency}${t.fee ? ` · 수수료 ${money(t.fee, i.currency)}` : ""}${i.currency !== "KRW" ? ` · 환율 ${num(t.fxRate, 2)}` : ""}</span>
-            <div class="tx-actions">
+          </summary>
+          <div class="m-row-detail">
+            <div><span>수수료</span><strong>${money(t.fee, i.currency)} ${i.currency}</strong></div>
+            <div><span>적용 환율</span><strong>${i.currency === "KRW" ? "1 (KRW)" : `${num(t.fxRate, 2)}원`}</strong></div>
+            <div class="m-row-actions">
               <button type="button" class="button quiet" data-edit="trades:${t.id}">수정</button>
               <button type="button" class="button quiet danger" data-delete="trades:${t.id}">삭제</button>
             </div>
           </div>
-        </article>`;
+        </details>`;
       }).join("") : '<div class="empty">조건에 맞는 항목이 없습니다.</div>'}
     </div>`;
 }
@@ -502,8 +516,9 @@ function chartLine(points) {
     return '<div class="empty">이 기간의 가격 기록이 없습니다.</div>';
   }
   const mobile = innerWidth <= 760;
-  const w = mobile ? Math.max(260, innerWidth - 72) : 1000, h = 300;
-  const left = mobile ? 44 : 68, right = mobile ? 36 : 58, top = 20, bottom = 38;
+  const mode = mobile ? trendMobileMetric : "both";
+  const w = mobile ? Math.max(280, innerWidth - 64) : 1000, h = mobile ? 240 : 300;
+  const left = mobile ? 46 : 68, right = mobile ? 14 : 58, top = 18, bottom = 34;
   const iw = w - left - right, ih = h - top - bottom;
   const max = Math.max(...points.map(p => Math.max(p.costKrw, p.valueKrw))) * 1.12 || 1;
   const minPct = Math.min(0, ...points.map(p => p.returnPct)) - 2;
@@ -516,38 +531,47 @@ function chartLine(points) {
   const entries = points.map((p, n) => ({ p, n })).filter(({ n }) => n % stride === 0 || n === points.length - 1);
   const line = (key, fn) => entries.map(({ p, n }) => `${x(n).toFixed(1)},${fn(p[key]).toFixed(1)}`).join(" ");
   const valuePoints = line("valueKrw", y);
+  const returnPoints = line("returnPct", yp);
   const baseY = (top + ih).toFixed(1);
   const firstX = x(entries[0].n).toFixed(1);
   const lastX = x(entries[entries.length - 1].n).toFixed(1);
-  const areaPoints = `${firstX},${baseY} ${valuePoints} ${lastX},${baseY}`;
+  const areaPoints = mode === "return"
+    ? `${firstX},${baseY} ${returnPoints} ${lastX},${baseY}`
+    : `${firstX},${baseY} ${valuePoints} ${lastX},${baseY}`;
 
-  trendChartState = { points, w, h, left, right, top, bottom, iw, ih, max, minPct, maxPct };
+  trendChartState = { points, mode, w, h, left, right, top, bottom, iw, ih, max, minPct, maxPct };
+  const steps = mobile ? [0, 1, 2, 3] : [0, 1, 2, 3, 4];
+  const div = steps.length - 1;
 
   return `<div class="chart-stage" id="trend-chart-stage">
     <svg class="chart" id="trend-svg" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="매수원가, 평가금액, 수익률 추이. 아래 일별 내역에서 숫자를 확인하세요.">
       <defs>
         <linearGradient id="trend-area-grad" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stop-color="var(--chart-1)" stop-opacity="0.22"/>
-          <stop offset="100%" stop-color="var(--chart-1)" stop-opacity="0.0"/>
+          <stop offset="0%" stop-color="${mode === "return" ? "var(--chart-4)" : "var(--chart-1)"}" stop-opacity="0.22"/>
+          <stop offset="100%" stop-color="${mode === "return" ? "var(--chart-4)" : "var(--chart-1)"}" stop-opacity="0.0"/>
         </linearGradient>
       </defs>
-      ${[0, 1, 2, 3, 4].map(n => {
-        const yy = top + (ih * n) / 4;
+      ${steps.map(n => {
+        const yy = top + (ih * n) / div;
+        const leftLabel = mode === "return"
+          ? `${num(maxPct - ((maxPct - minPct) * n) / div, 0)}%`
+          : (mobile ? `${num((max * (1 - n / div)) / 1e8, 1)}억` : `${num((max * (1 - n / div)) / 10000)}만`);
+        const rightLabel = mode === "both" ? `<text x="${w - right + 8}" y="${yy + 4}">${num(maxPct - ((maxPct - minPct) * n) / div, 0)}%</text>` : "";
         return `<line class="gridline" x1="${left}" x2="${w - right}" y1="${yy}" y2="${yy}"/>
-          <text x="${left - 10}" y="${yy + 4}" text-anchor="end">${mobile ? `${num((max * (1 - n / 4)) / 1e8, 1)}억` : `${num((max * (1 - n / 4)) / 10000)}만`}</text>
-          <text x="${w - right + 8}" y="${yy + 4}">${num(maxPct - ((maxPct - minPct) * n) / 4, 0)}%</text>`;
+          <text x="${left - 8}" y="${yy + 4}" text-anchor="end">${leftLabel}</text>${rightLabel}`;
       }).join("")}
       <polygon points="${areaPoints}" fill="url(#trend-area-grad)"/>
-      <polyline points="${line("costKrw", y)}" fill="none" stroke="var(--chart-3)" stroke-width="2.2" vector-effect="non-scaling-stroke"/>
-      <polyline points="${valuePoints}" fill="none" stroke="var(--chart-1)" stroke-width="2.6" vector-effect="non-scaling-stroke"/>
-      <polyline points="${line("returnPct", yp)}" fill="none" stroke="var(--chart-4)" stroke-width="2" stroke-dasharray="5 4" vector-effect="non-scaling-stroke"/>
+      ${mode !== "return" ? `<polyline points="${line("costKrw", y)}" fill="none" stroke="var(--chart-3)" stroke-width="2" vector-effect="non-scaling-stroke"/>` : ""}
+      ${mode !== "return" ? `<polyline points="${valuePoints}" fill="none" stroke="var(--chart-1)" stroke-width="2.6" vector-effect="non-scaling-stroke"/>` : ""}
+      ${mode !== "value" ? `<polyline points="${returnPoints}" fill="none" stroke="var(--chart-4)" stroke-width="${mode === "return" ? "2.5" : "2"}"${mode === "both" ? ' stroke-dasharray="5 4"' : ""} vector-effect="non-scaling-stroke"/>` : ""}
       <line class="chart-crosshair" id="trend-crosshair" x1="0" x2="0" y1="${top}" y2="${top + ih}"/>
-      <circle class="chart-dot" id="trend-dot-cost" r="4.5" fill="var(--chart-3)"/>
-      <circle class="chart-dot" id="trend-dot-value" r="5" fill="var(--chart-1)"/>
+      <circle class="chart-dot" id="trend-dot-cost" r="4" fill="var(--chart-3)"/>
+      <circle class="chart-dot" id="trend-dot-value" r="4.8" fill="var(--chart-1)"/>
       <circle class="chart-dot" id="trend-dot-pct" r="4.5" fill="var(--chart-4)"/>
       ${(mobile ? [0, 0.5, 1] : [0, 0.25, 0.5, 0.75, 1]).map(n => {
         const index = Math.round((points.length - 1) * n);
-        return `<text x="${x(index)}" y="${h - 8}" text-anchor="middle">${points[index].date.slice(2).replaceAll("-", ".")}</text>`;
+        const anchor = n === 0 ? "start" : n === 1 ? "end" : "middle";
+        return `<text x="${x(index)}" y="${h - 8}" text-anchor="${mobile ? anchor : "middle"}">${points[index].date.slice(2).replaceAll("-", ".")}</text>`;
       }).join("")}
       <rect id="trend-hit" x="${left}" y="${top}" width="${iw}" height="${ih}" fill="transparent" style="cursor:crosshair"/>
     </svg>
@@ -562,7 +586,7 @@ function wireTrendInteraction() {
   const tooltip = $("#trend-tooltip");
   if (!stage || !svg || !hit || !tooltip || !trendChartState) return;
 
-  const { points, w, left, right, top, iw, ih, max, minPct, maxPct } = trendChartState;
+  const { points, mode, w, left, right, top, iw, ih, max, minPct, maxPct } = trendChartState;
   const crosshair = $("#trend-crosshair");
   const dotValue = $("#trend-dot-value");
   const dotCost = $("#trend-dot-cost");
@@ -583,9 +607,13 @@ function wireTrendInteraction() {
     crosshair.setAttribute("x1", cx);
     crosshair.setAttribute("x2", cx);
     crosshair.classList.add("is-visible");
-    dotValue.setAttribute("cx", cx); dotValue.setAttribute("cy", cyVal); dotValue.classList.add("is-visible");
-    dotCost.setAttribute("cx", cx); dotCost.setAttribute("cy", cyCost); dotCost.classList.add("is-visible");
-    dotPct.setAttribute("cx", cx); dotPct.setAttribute("cy", cyPct); dotPct.classList.add("is-visible");
+    if (mode !== "return") {
+      dotValue.setAttribute("cx", cx); dotValue.setAttribute("cy", cyVal); dotValue.classList.add("is-visible");
+      dotCost.setAttribute("cx", cx); dotCost.setAttribute("cy", cyCost); dotCost.classList.add("is-visible");
+    }
+    if (mode !== "value") {
+      dotPct.setAttribute("cx", cx); dotPct.setAttribute("cy", cyPct); dotPct.classList.add("is-visible");
+    }
 
     const pnl = p.valueKrw - p.costKrw;
     tooltip.innerHTML =
@@ -596,11 +624,11 @@ function wireTrendInteraction() {
 
     tooltip.classList.add("is-visible");
     const stageW = stage.clientWidth;
-    const tipW = tooltip.offsetWidth || 210;
+    const tipW = tooltip.offsetWidth || 200;
     const rightAxisPx = (right / w) * stageW;
     const px = (cx / w) * stageW;
-    const placeLeft = px + tipW + rightAxisPx + 20 > stageW;
-    tooltip.style.left = `${Math.max(8, placeLeft ? px - tipW - 14 : px + 14)}px`;
+    const placeLeft = px + tipW + rightAxisPx + 16 > stageW;
+    tooltip.style.left = `${Math.max(6, placeLeft ? px - tipW - 10 : px + 10)}px`;
   };
 
   const hide = () => {
@@ -626,23 +654,38 @@ function trendPage() {
   const points = trendPoints(), last = points.at(-1), first = points[0];
   const valueDelta = last && first ? last.valueKrw - first.valueKrw : 0;
   const returnDelta = last && first ? last.returnPct - first.returnPct : 0;
+  const mobile = innerWidth <= 760;
   return pageHead("자산 트렌드", "일별 가짜 시세·환율과 거래 원장으로 계산한 자산 변화입니다.") +
     `<section class="panel">
       <div class="section-head">
         <h2>자산의 흐름</h2>
         <div class="range" aria-label="조회 기간">${["1M", "3M", "6M", "1Y", "3Y", "5Y", "전체"].map(r => `<button type="button" data-range="${r}" aria-pressed="${r === range}">${r}</button>`).join("")}</div>
       </div>
-      ${last ? `<div class="trend-summary">
+      ${last ? `<div class="trend-summary desktop-only-grid">
         <div class="trend-tile"><small>현재 평가금액</small><strong>${won(last.valueKrw)}</strong><span class="tile-sub">매수원가 ${won(last.costKrw)}</span></div>
         <div class="trend-tile"><small>기간 평가금액 변화 (${range})</small><strong class="${tone(valueDelta)}">${signed(valueDelta)}원</strong><span class="tile-sub">기간 시작 ${won(first.valueKrw)}</span></div>
         <div class="trend-tile"><small>현재 평가 수익률</small><strong class="${tone(last.returnPct)}">${signed(last.returnPct, 2)}%</strong><span class="tile-sub">기간 변화 ${signed(returnDelta, 2)}%p</span></div>
       </div>
-      <div class="chart-info"><span>${dateText(first.date)} — ${dateText(last.date)}</span><span>차트 위에 마우스를 올리면 일별 상세 수치를 볼 수 있습니다</span></div>` : ""}
+      <div class="mobile-kpi-card">
+        <div class="mobile-kpi-main">
+          <span class="small muted">현재 평가금액 (${range} 변화)</span>
+          <strong>${won(last.valueKrw)}</strong>
+          <span class="mobile-kpi-delta ${tone(valueDelta)}">${signed(valueDelta)}원 · 수익률 ${signed(last.returnPct, 2)}% (${signed(returnDelta, 2)}%p)</span>
+        </div>
+        <div class="mobile-kpi-foot"><span>매수원가 ${won(last.costKrw)}</span><span>${dateText(first.date)} ~ ${dateText(last.date)}</span></div>
+      </div>
+      <div class="trend-mobile-bar">
+        <div class="range" aria-label="차트 지표 선택">
+          <button type="button" data-trend-metric="value" aria-pressed="${trendMobileMetric === "value"}">금액 추이</button>
+          <button type="button" data-trend-metric="return" aria-pressed="${trendMobileMetric === "return"}">수익률</button>
+        </div>
+        <span class="small muted">터치하여 확인</span>
+      </div>
+      <div class="chart-info desktop-only-flex"><span>${dateText(first.date)} — ${dateText(last.date)}</span><span>차트 위에 마우스를 올리면 일별 상세 수치를 볼 수 있습니다</span></div>` : ""}
       ${chartLine(points)}
       <div class="chart-legend">
-        <span><i class="swatch" style="background:var(--chart-3)"></i>매수원가</span>
-        <span><i class="swatch" style="background:var(--chart-1)"></i>평가금액</span>
-        <span><i class="swatch" style="background:var(--chart-4)"></i>수익률 (점선)</span>
+        ${(!mobile || trendMobileMetric === "value") ? '<span><i class="swatch" style="background:var(--chart-3)"></i>매수원가</span><span><i class="swatch" style="background:var(--chart-1)"></i>평가금액</span>' : ""}
+        ${(!mobile || trendMobileMetric === "return") ? `<span><i class="swatch" style="background:var(--chart-4)"></i>수익률${mobile ? "" : " (점선)"}</span>` : ""}
       </div>
     </section>
     <p class="note">수익률 = (평가금액 − 잔여 매수원가) ÷ 잔여 매수원가. 실현 손익·배당을 포함한 시간가중 수익률이 아닙니다.</p>
@@ -745,22 +788,29 @@ function dividendPage() {
 
   return pageHead("배당", "지급일 환율로 환산한 연도·월별 배당 기록입니다.", addButton("dividends")) +
     `<section class="panel">
-      <div class="section-head">
+      <div class="section-head dividend-head">
         <h2>월별 수령액</h2>
-        <div class="actions">
+        <div class="actions dividend-controls">
           <select id="dividend-year" class="inline-select" aria-label="조회 연도">${(years.length ? years : [dividendYear]).map(y => `<option value="${y}"${y === dividendYear ? " selected" : ""}>${y}년</option>`).join("")}</select>
           <div class="range" aria-label="세금 기준">${[["net", "세후"], ["gross", "세전"]].map(([key, label]) => `<button type="button" data-mode="${key}" aria-pressed="${dividendMode === key}">${label}</button>`).join("")}</div>
         </div>
       </div>
-      <div class="trend-summary">
+      <div class="trend-summary desktop-only-grid">
         <div class="trend-tile"><small>${dividendYear}년 합계 (${modeLabel})</small><strong>${won(total)}</strong></div>
         <div class="trend-tile"><small>월 평균 수령액 (${avgMonths}개월 기준)</small><strong>${won(monthlyAvg)}</strong></div>
         <div class="trend-tile"><small>지급 건수</small><strong>${own.length}건</strong></div>
       </div>
+      <div class="mobile-kpi-card">
+        <div class="mobile-kpi-main">
+          <span class="small muted">${dividendYear}년 합계 (${modeLabel})</span>
+          <strong>${won(total)}</strong>
+        </div>
+        <div class="mobile-kpi-foot"><span>월 평균 ${won(monthlyAvg)} (${avgMonths}개월)</span><span>${own.length}건 지급</span></div>
+      </div>
       ${dividendChart(months, max, total)}
     </section>
     <section class="tree">
-      <div class="section-head"><h2>배당 내역</h2><span class="muted small">연도 → 월 → 종목 (${modeLabel} 기준)</span></div>
+      <div class="section-head"><h2>배당 내역</h2><span class="muted small">연도 → 월 → 종목 (${modeLabel})</span></div>
       <div class="panel table-panel">
         ${years.length ? years.map(y => {
           const yearRecords = data.dividends.filter(d => d.date.startsWith(y));
@@ -784,25 +834,26 @@ function dividendPage() {
                 <div class="dividends-mobile">
                   ${records.map(d => {
                     const i = instrument(d.instrumentId);
-                    return `<article class="tx-card">
-                      <div class="tx-top">
-                        <div>
-                          <strong>${html(i.name)}</strong>
-                          <span class="secondary">${dateText(d.date)} · ${html(accountName(d.accountId))}</span>
+                    return `<details class="m-row">
+                      <summary class="m-row-main">
+                        <div class="m-row-left">
+                          <strong class="m-name"><span>${html(i.name)}</span></strong>
+                          <span class="m-sub">${d.date.slice(2).replaceAll("-", ".")} · ${html(accountName(d.accountId))}</span>
                         </div>
-                        <div class="tx-right">
-                          <strong>${won(dividendValue(d))}</strong>
-                          <span class="secondary">${modeLabel} KRW</span>
+                        <div class="m-row-right">
+                          <strong class="m-val">${won(dividendValue(d))}</strong>
+                          <span class="m-sub">세전 ${money(d.gross, i.currency)} ${i.currency}</span>
                         </div>
-                      </div>
-                      <div class="tx-meta">
-                        <span>세전 ${money(d.gross, i.currency)} · 세금 ${money(d.tax, i.currency)} ${i.currency}${i.currency !== "KRW" ? ` · 환율 ${num(d.fxRate, 2)}` : ""}</span>
-                        <div class="tx-actions">
+                      </summary>
+                      <div class="m-row-detail">
+                        <div><span>세금</span><strong>${money(d.tax, i.currency)} ${i.currency}</strong></div>
+                        <div><span>적용 환율</span><strong>${i.currency === "KRW" ? "1 (KRW)" : `${num(d.fxRate, 2)}원`}</strong></div>
+                        <div class="m-row-actions">
                           <button type="button" class="button quiet" data-edit="dividends:${d.id}">수정</button>
                           <button type="button" class="button quiet danger" data-delete="dividends:${d.id}">삭제</button>
                         </div>
                       </div>
-                    </article>`;
+                    </details>`;
                   }).join("")}
                 </div>
               </details>`;
@@ -819,13 +870,21 @@ function bondPage() {
   const annualInterestKrw = data.bonds.reduce((s, b) => s + b.quantity * b.faceValue * (b.couponRate / 100) * b.fxRate, 0);
   const nextEvents = data.bonds.flatMap(b => b.schedule[0] ? [{ date: b.schedule[0].date, amount: b.schedule[0].interestKrw, name: instrument(b.instrumentId).name }] : []).sort((a, b) => a.date.localeCompare(b.date));
   const nextEvent = nextEvents[0];
+  const mobile = innerWidth <= 760;
 
   return pageHead("채권", "보유 채권의 표면금리, 이자 지급일, 만기 원금 일정을 확인하세요.") +
     `<div class="notice">예상 일정은 현재 보유 수량 기준입니다. 이자는 세전이며 외화는 ${dateText(data.asOf)} 환율로 환산합니다.</div>
-    ${data.bonds.length ? `<div class="trend-summary bond-summary">
+    ${data.bonds.length ? `<div class="trend-summary bond-summary desktop-only-grid">
       <div class="trend-tile"><small>보유 채권 총 평가금액</small><strong>${won(totalBondValue)}</strong><span class="tile-sub">총 ${data.bonds.length}개 종목</span></div>
       <div class="trend-tile"><small>연간 예상 세전 이자</small><strong>${won(annualInterestKrw)}</strong><span class="tile-sub">현재 보유 수량 · 기준일 환율</span></div>
       <div class="trend-tile"><small>가장 빠른 이자 지급일</small><strong>${nextEvent ? dateText(nextEvent.date) : "—"}</strong><span class="tile-sub">${nextEvent ? `${html(nextEvent.name)} · ${won(nextEvent.amount)}` : "예정 일정 없음"}</span></div>
+    </div>
+    <div class="mobile-kpi-card bond-mobile-summary">
+      <div class="mobile-kpi-main">
+        <span class="small muted">보유 채권 총 평가금액 (${data.bonds.length}종목)</span>
+        <strong>${won(totalBondValue)}</strong>
+      </div>
+      <div class="mobile-kpi-foot"><span>연 예상 이자 ${won(annualInterestKrw)}</span><span>다음 지급 ${nextEvent ? dateText(nextEvent.date) : "—"}</span></div>
     </div>` : ""}
     <div class="bond-grid tree">
       ${data.bonds.length ? data.bonds.map(b => {
@@ -833,19 +892,25 @@ function bondPage() {
         const totalInterest = b.schedule.reduce((s, item) => s + item.interestKrw, 0);
         const totalPrincipal = b.schedule.reduce((s, item) => s + item.principalKrw, 0);
         const t = tone(b.unrealizedPnlKrw);
-        return `<section class="panel">
-          <div class="section-head">
-            <div class="bond-title">${html(i.name)}</div>
-            <span class="pill">${i.currency}</span>
+        return `<section class="panel bond-card">
+          <div class="bond-card-head">
+            <div class="bond-card-left">
+              <div class="bond-title">${html(i.name)}</div>
+              <p class="muted small">연 ${num(b.couponRate, 2)}% · 만기 ${dateText(b.maturityDate)} · ${i.currency}</p>
+            </div>
+            <div class="bond-card-right">
+              <strong>${won(b.valueKrw)}</strong>
+              <span class="small ${t}">${signed(b.unrealizedPnlKrw)}원 (${signed(b.unrealizedReturnPct, 1)}%)</span>
+            </div>
           </div>
-          <p class="muted small">${html(accountName(b.accountId))} · ${i.symbol}</p>
+          <p class="bond-submeta small muted">${html(accountName(b.accountId))} · ${num(b.quantity)}좌 (액면 ${money(b.faceValue, i.currency)})</p>
           <dl class="bond-values">
             <div><dt>평가금액</dt><dd>${won(b.valueKrw)}<div class="bond-pnl ${t}">${signed(b.unrealizedPnlKrw)}원 (${signed(b.unrealizedReturnPct, 2)}%)</div></dd></div>
             <div><dt>표면금리 (연)</dt><dd>${num(b.couponRate, 2)}%</dd></div>
             <div><dt>보유 수량 / 단위 액면</dt><dd>${num(b.quantity)}좌 / ${money(b.faceValue, i.currency)}</dd></div>
             <div><dt>만기일</dt><dd>${dateText(b.maturityDate)}</dd></div>
           </dl>
-          <details open>
+          <details${mobile ? "" : " open"}>
             <summary>이자·원금 지급 일정 <span class="num">${b.schedule.length}회</span></summary>
             ${table(["예정일", "세전 이자", "만기 원금"], b.schedule.map(s => `<tr><td>${dateText(s.date)}</td><td class="num">${num(s.interestKrw)}</td><td class="num">${s.principalKrw ? `<strong>${num(s.principalKrw)}</strong>` : "—"}</td></tr>`).join(""), `${i.name} 지급 일정`, "", 1)}
             <div class="bond-foot"><span>향후 총 세전 이자 <strong>${won(totalInterest)}</strong></span><span>만기 원금 <strong>${won(totalPrincipal)}</strong></span></div>
@@ -1122,7 +1187,15 @@ function wirePage() {
   $("#clear-filters")?.addEventListener("click", () => {
     for (const k in filters) filters[k] = "";
     render();
-    $("#clear-filters").focus();
+    $("#clear-filters")?.focus();
+  });
+  $("#clear-filters-mobile")?.addEventListener("click", () => {
+    for (const k in filters) filters[k] = "";
+    render();
+  });
+  $("#toggle-mobile-filters")?.addEventListener("click", () => {
+    mobileFiltersOpen = !mobileFiltersOpen;
+    render();
   });
   $("#dividend-year")?.addEventListener("change", e => {
     dividendYear = e.target.value;
@@ -1170,6 +1243,7 @@ content.addEventListener("click", e => {
     confirmAction(`이 ${kind === "trades" ? "거래" : "배당"}를 삭제할까요?`, "삭제하면 관련 집계가 다시 계산됩니다. 이 작업은 취소할 수 없습니다.", "삭제", () => api(`${kind}/${id}`, { method: "DELETE" }));
   }
   if (target.dataset.range) { range = target.dataset.range; render(); $(`[data-range="${range}"]`).focus(); }
+  if (target.dataset.trendMetric) { trendMobileMetric = target.dataset.trendMetric; render(); $(`[data-trend-metric="${trendMobileMetric}"]`).focus(); }
   if (target.dataset.allocation) { allocationMode = target.dataset.allocation; render(); $(`[data-allocation="${allocationMode}"]`).focus(); }
   if (target.dataset.sort) { holdingsSort = target.dataset.sort; render(); $(`[data-sort="${holdingsSort}"]`).focus(); }
   if (target.dataset.mode) { dividendMode = target.dataset.mode; render(); $(`[data-mode="${dividendMode}"]`).focus(); }
@@ -1281,7 +1355,7 @@ let chartWidth = innerWidth;
 window.addEventListener("resize", () => {
   if (chartWidth === innerWidth) return;
   chartWidth = innerWidth;
-  if (data && ["trend", "dividends"].includes(route)) render();
+  if (data && ["trend", "dividends", "bonds"].includes(route)) render();
 });
 
 $("#reset").onclick = () => confirmAction(

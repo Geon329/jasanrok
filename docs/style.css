@@ -2308,8 +2308,24 @@ dialog.wide {
 .mobile-app-title,
 .mobile-tabbar,
 .trades-mobile,
-.dividends-mobile {
+.dividends-mobile,
+.mobile-kpi-card,
+.trend-mobile-bar,
+.mobile-filter-bar,
+.bond-card-right,
+.bond-submeta {
   display: none;
+}
+
+.bond-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: var(--s3);
+}
+
+.bond-card-left p {
+  margin-top: 3px;
 }
 
 /* Reduced Motion */
@@ -2539,33 +2555,12 @@ dialog.wide {
     padding: 11px 18px;
   }
 
-  .ticker-bar {
-    padding: 12px 14px;
-    margin-bottom: var(--s4);
-    border-radius: 16px;
-  }
-
-  .top-values {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: var(--s2);
-    width: 100%;
-  }
-
-  .top-values > div {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
-  .top-values strong {
-    font-size: 13px;
-  }
-
-  .top-values .delta-pill {
-    align-self: flex-start;
-    font-size: 11px;
-    padding: 1px 7px;
+  /* Hide duplicate desktop ticker & desktop-only grids on mobile */
+  .ticker-bar,
+  .desktop-only-grid,
+  .desktop-only-flex,
+  .bond-values {
+    display: none;
   }
 
   .page-head {
@@ -2586,8 +2581,9 @@ dialog.wide {
   .page-head > .button {
     font-size: 13px;
     padding-inline: 14px;
-    min-height: 40px;
+    min-height: 38px;
     border-radius: var(--pill);
+    flex-shrink: 0;
   }
 
   .page-head .button .icon {
@@ -2611,7 +2607,7 @@ dialog.wide {
   }
 
   .panel {
-    padding: var(--s5);
+    padding: 18px 16px;
     border-radius: 18px;
   }
 
@@ -2622,12 +2618,133 @@ dialog.wide {
 
   .section-head {
     flex-wrap: wrap;
-    gap: var(--s3);
+    gap: 10px;
+    margin-bottom: var(--s4);
+  }
+
+  /* Compact Single-Card Mobile KPI (Trend / Dividends / Bonds) */
+  .mobile-kpi-card {
+    display: grid;
+    gap: 10px;
+    padding: 14px 16px;
+    margin-bottom: var(--s4);
+    border-radius: var(--radius-md);
+    background: var(--surface-subtle);
+  }
+
+  .bond-mobile-summary {
+    margin-top: var(--s4);
+    margin-bottom: 0;
+    background: var(--surface);
+    box-shadow: var(--shadow-card);
+  }
+
+  .mobile-kpi-main {
+    display: grid;
+    gap: 2px;
+  }
+
+  .mobile-kpi-main strong {
+    font-size: 22px;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    white-space: nowrap;
+  }
+
+  .mobile-kpi-delta {
+    font-size: 12.5px;
+    font-weight: 700;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .mobile-kpi-foot {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    padding-top: 8px;
+    border-top: var(--hairline) solid var(--line);
+    font-size: 12px;
+    color: var(--muted);
+    font-weight: 600;
+  }
+
+  .mobile-kpi-foot span {
+    white-space: nowrap;
+  }
+
+  /* Trend Single-Axis Metric Toggle Bar */
+  .trend-mobile-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: var(--s3);
+  }
+
+  /* Dividend Header: Strict 2-Row No-Wrap Lock */
+  .dividend-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .dividend-controls {
+    display: flex;
+    flex-wrap: nowrap;
+    justify-content: space-between;
+    align-items: center;
+    width: 100%;
+    gap: 8px;
+  }
+
+  .dividend-controls .inline-select {
+    width: auto;
+    min-width: 96px;
+    height: 44px;
+    min-height: 44px;
+    line-height: 42px;
+    flex-shrink: 0;
+  }
+
+  .bar-label {
+    align-items: center;
+  }
+
+  .bar-label > span:first-child {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .bar-label-main,
+  .bar-label small {
+    margin-left: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .bar-label small {
+    font-size: 11.5px;
+  }
+
+  .dividend-controls .range {
+    flex-shrink: 0;
   }
 
   .sort-controls {
     width: 100%;
     justify-content: space-between;
+    flex-wrap: nowrap;
+    gap: 8px;
+  }
+
+  .sort-controls > .button.quiet {
+    display: none;
   }
 
   .allocation {
@@ -2637,7 +2754,7 @@ dialog.wide {
   }
 
   .donut {
-    --donut: 168px;
+    --donut: 164px;
   }
 
   .legend {
@@ -2649,10 +2766,10 @@ dialog.wide {
   }
 
   .table-panel > .section-head {
-    padding: var(--s5) var(--s5) var(--s3);
+    padding: 18px 16px 12px;
   }
 
-  /* Switch Tables to Native Mobile Card Lists */
+  /* Switch Tables to Unified 2-Col Toss-Style Mobile List */
   .holdings-desktop,
   .trades-desktop,
   .dividends-desktop {
@@ -2665,123 +2782,221 @@ dialog.wide {
     display: block;
   }
 
-  .holding-card {
-    padding: var(--s4) var(--s5);
+  .m-row {
     border-top: var(--hairline) solid var(--line);
   }
 
-  .holding-card-head {
+  .m-row > summary.m-row-main {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 12px;
+    padding: 14px 16px;
+    min-height: 64px;
+    list-style: none;
+    cursor: pointer;
+  }
+
+  .m-row > summary.m-row-main::before {
+    display: none;
+  }
+
+  .m-row-left {
+    min-width: 0;
+    display: grid;
+    gap: 3px;
+  }
+
+  .m-name {
     display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: var(--s3);
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    font-size: 14.5px;
+    font-weight: 700;
+    color: var(--ink);
   }
 
-  .holding-card-head strong {
-    font-size: 15.5px;
-    display: block;
+  .m-name span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
-  .holding-card dl {
+  .m-row-right {
+    text-align: right;
+    display: grid;
+    gap: 3px;
+    flex-shrink: 0;
+  }
+
+  .m-val {
+    font-size: 14.5px;
+    font-weight: 700;
+    white-space: nowrap;
+  }
+
+  .m-sub {
+    font-size: 12px;
+    color: var(--muted);
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .m-sub.profit {
+    color: var(--profit);
+    font-weight: 600;
+  }
+
+  .m-sub.loss {
+    color: var(--loss);
+    font-weight: 600;
+  }
+
+  .m-row-detail {
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 10px 12px;
-    margin: var(--s3) 0 0;
-    padding: 12px;
-    border-radius: var(--radius-md);
+    padding: 12px 16px 14px;
     background: var(--surface-subtle);
+    border-top: var(--hairline) solid var(--line);
+    font-size: 12.5px;
   }
 
-  .holding-card dt {
+  .m-row-detail > div {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .m-row-detail span {
     font-size: 11.5px;
     color: var(--muted);
     font-weight: 600;
   }
 
-  .holding-card dd {
-    margin: 2px 0 0;
-    font-size: 14px;
+  .m-row-detail strong {
+    font-size: 13px;
     font-weight: 700;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
-  .holding-card .secondary,
-  .tx-card .secondary {
-    font-size: 12px;
-    color: var(--muted);
-    display: block;
-    margin-top: 2px;
-  }
-
-  /* Native Mobile Transaction & Dividend List Items */
-  .tx-card {
-    padding: 14px var(--s5);
+  .m-row-actions {
+    grid-column: 1 / -1;
+    display: flex !important;
+    justify-content: flex-end;
+    gap: 6px;
+    padding-top: 6px;
     border-top: var(--hairline) solid var(--line);
+  }
+
+  .m-row-actions .button.quiet {
+    min-height: 34px;
+    padding: 0 12px;
+    font-size: 12.5px;
+    background: var(--surface);
+    border: var(--hairline) solid var(--line);
+  }
+
+  /* Compact Bond Cards on Mobile */
+  .bond-card {
+    padding: 16px;
+  }
+
+  .bond-card-head {
     display: grid;
-    gap: 8px;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 10px;
+    align-items: start;
   }
 
-  .tx-top {
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: var(--s3);
+  .bond-card-left {
+    min-width: 0;
   }
 
-  .tx-top strong {
-    font-size: 15px;
-    display: block;
+  .bond-title {
+    font-size: 15.5px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
-  .tx-right {
+  .bond-card-left p {
+    font-size: 12px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .bond-card-right {
+    display: grid;
     text-align: right;
-    display: flex;
-    flex-direction: column;
-    align-items: flex-end;
-    gap: 3px;
+    gap: 2px;
     flex-shrink: 0;
   }
 
-  .tx-right strong {
-    font-size: 15px;
+  .bond-card-right strong {
+    font-size: 15.5px;
+    white-space: nowrap;
   }
 
-  .tx-meta {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--s2);
-    flex-wrap: wrap;
+  .bond-card-right span {
     font-size: 12px;
-    color: var(--muted);
+    font-weight: 600;
+    white-space: nowrap;
   }
 
-  .tx-actions {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    margin-left: auto;
+  .bond-submeta {
+    display: block;
+    margin-top: 8px;
+    padding-bottom: 10px;
+    font-size: 12px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
-  .tx-actions .button.quiet {
-    min-height: 32px;
-    padding-inline: 8px;
+  .bond-grid details summary {
+    min-height: 44px;
+    font-size: 13.5px;
+  }
+
+  .bond-grid table td,
+  .bond-grid table th {
+    padding: 10px 8px;
     font-size: 12.5px;
   }
 
-  .trade-summary-bar {
-    padding: 12px var(--s4);
-    gap: var(--s3) var(--s5);
+  /* Collapsible Mobile Filter Drawer on Trades */
+  .mobile-filter-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: var(--s3);
   }
 
-  .table-foot {
-    padding: 12px var(--s5);
+  .mobile-filter-toggle {
+    flex: 1;
+    justify-content: space-between;
+    min-height: 42px;
+    border-radius: 12px;
   }
 
   .filters {
-    display: grid;
+    display: none;
     grid-template-columns: 1fr 1fr;
     gap: var(--s3);
     padding: var(--s4);
+    margin-bottom: var(--s4);
+  }
+
+  .filters.is-open {
+    display: grid;
   }
 
   .filters .field {
@@ -2796,26 +3011,33 @@ dialog.wide {
     grid-column: 1 / -1;
   }
 
-  select {
+  .filters select,
+  dialog select {
     width: 100%;
   }
 
-  .trend-summary {
-    grid-template-columns: 1fr;
-    gap: var(--s3);
-  }
-
-  .chart {
-    --chart-height: var(--chart-height-mobile);
-  }
-
-  .chart-legend {
-    gap: var(--s3);
+  .trade-summary-bar {
+    padding: 10px 16px;
+    gap: 6px 14px;
     font-size: 12px;
   }
 
-  .chart-info {
-    flex-wrap: wrap;
+  .trade-summary-bar > div {
+    white-space: nowrap;
+  }
+
+  .table-foot {
+    padding: 12px 16px;
+  }
+
+  .chart {
+    --chart-height: 228px;
+  }
+
+  .chart-legend {
+    gap: var(--s4);
+    font-size: 12px;
+    margin-top: var(--s3);
   }
 
   .range {
@@ -2834,22 +3056,20 @@ dialog.wide {
     min-width: 36px;
     font-size: 12.5px;
     flex-shrink: 0;
+    white-space: nowrap;
   }
 
   .bond-grid {
-    gap: var(--s4);
-  }
-
-  .bond-values {
-    gap: var(--s2);
+    gap: var(--s3);
   }
 
   .tree details > details {
-    margin-left: var(--s2);
+    margin-left: 10px;
   }
 
   details > summary {
-    padding-inline: var(--s4);
+    padding-inline: 16px;
+    font-size: 14px;
   }
 
   .form-grid {
