@@ -1,5 +1,6 @@
-// 증권사 Open API 연결: 토큰 발급과 (KIS만) 잔고 조회 1회. 매매 기능은 넣지 않는다.
+// 증권사 Open API 연결: 토큰 발급과 조회 전용 잔고 동기화. 매매 기능은 넣지 않는다.
 // 앱키·시크릿·계좌번호 전체는 OS 자격 증명 저장소(Bun.secrets)에만, 토큰은 메모리에만 둔다.
+import { syncBrokerHoldings } from "./db.js";
 const SERVICE = "jasanrok";
 const TIMEOUT_MS = 10000;
 const REUSE_MARGIN_MS = 60000;
@@ -11,6 +12,7 @@ const BASE = {
   // NH 접근토큰은 운영 서버에서만 발급하고 모의 호출에도 같은 토큰을 쓴다.
   nh: { real: "https://api.nhplug.com:8443", mock: "https://api.nhplug.com:8443" }
 };
+const NH_DATA_BASE = { real: "https://api.nhplug.com:8443", mock: "https://moapi.nhplug.com:8443" };
 
 const keyField = label => ({ name: "appKey", label, type: "text" });
 const secretField = label => ({ name: "appSecret", label, type: "password" });
@@ -114,9 +116,37 @@ export function tokenRequest(broker, environment, creds) {
 }
 
 // KIS 주식잔고조회: GET, 실전 TTTC8434R / 모의 VTTC8434R (공식 샘플 inquire_balance.py)
-export function kisBalanceRequest(environment, creds, token) {
-  const query = new URLSearchParams({ CANO: creds.cano, ACNT_PRDT_CD: creds.productCode, AFHR_FLPR_YN: "N", OFL_YN: "", INQR_DVSN: "02", UNPR_DVSN: "01", FUND_STTL_ICLD_YN: "N", FNCG_AMT_AUTO_RDPT_YN: "N", PRCS_DVSN: "00", CTX_AREA_FK100: "", CTX_AREA_NK100: "" });
-  return { url: `${BASE.kis[environment]}/uapi/domestic-stock/v1/trading/inquire-balance?${query}`, init: { method: "GET", headers: { "Content-Type": "application/json; charset=utf-8", authorization: `Bearer ${token}`, appkey: creds.appKey, appsecret: creds.appSecret, tr_id: environment === "real" ? "TTTC8434R" : "VTTC8434R", custtype: "P" } } };
+export function kisBalanceRequest(environment, creds, token, fk100 = "", nk100 = "", trCont = "") {
+  const query = new URLSearchParams({ CANO: creds.cano, ACNT_PRDT_CD: creds.productCode, AFHR_FLPR_YN: "N", OFL_YN: "", INQR_DVSN: "02", UNPR_DVSN: "01", FUND_STTL_ICLD_YN: "N", FNCG_AMT_AUTO_RDPT_YN: "N", PRCS_DVSN: "00", CTX_AREA_FK100: fk100, CTX_AREA_NK100: nk100 });
+  const headers = { "Content-Type": "application/json; charset=utf-8", authorization: `Bearer ${token}`, appkey: creds.appKey, appsecret: creds.appSecret, tr_id: environment === "real" ? "TTTC8434R" : "VTTC8434R", custtype: "P" };
+  if (trCont) headers.tr_cont = trCont;
+  return { url: `${BASE.kis[environment]}/uapi/domestic-stock/v1/trading/inquire-balance?${query}`, init: { method: "GET", headers } };
+}
+
+// 키움 REST 계좌평가잔고내역요청: POST /api/dostk/acnt (api-id: kt00018)
+export function kiwoomBalanceRequest(environment, token) {
+  return {
+    url: `${BASE.kiwoom[environment]}/api/dostk/acnt`,
+    init: {
+      method: "POST",
+      headers: { "Content-Type": "application/json;charset=UTF-8", authorization: `Bearer ${token}`, "api-id": "kt00018" },
+      body: JSON.stringify({ qry_tp: "1", dmst_stex_tp: "KRX" })
+    }
+  };
+}
+
+// NH Namuh PLUG 계좌목록 & 국내주식 잔고조회: POST /n2/acctinfo, POST /krstock/inquiry/v1/balance
+export function nhAccountListRequest(environment, token) {
+  return {
+    url: `${NH_DATA_BASE[environment]}/n2/acctinfo`,
+    init: { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: JSON.stringify({ Input_0: {} }) }
+  };
+}
+export function nhBalanceRequest(environment, token, actNo) {
+  return {
+    url: `${NH_DATA_BASE[environment]}/krstock/inquiry/v1/balance`,
+    init: { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: JSON.stringify({ Input_0: { act_no: actNo } }) }
+  };
 }
 
 const kstTime = digits => {
@@ -267,6 +297,122 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
         for (const key of tokens.keys()) if (key.startsWith(`${id}:`)) tokens.delete(key);
         db.query("DELETE FROM broker_connections WHERE broker=?").run(id);
         return { connection: connection(null) };
+      });
+    },
+    sync(id) {
+      return guarded(id, async broker => {
+        const row = rowOf(id);
+        if (!row) throw new Error("저장된 연결이 없습니다. 먼저 연결하기를 완료하세요.");
+        let creds;
+        try { creds = JSON.parse(await secrets.get({ service: SERVICE, name: `broker:${id}` }) ?? "null"); }
+        catch (e) { throw new Error(`자격 증명 관리자를 읽지 못했습니다 · ${e.message}`); }
+        if (!creds) {
+          saveRow(id, row.environment, row.accountMasked, "error", "자격 증명 관리자에 저장된 키가 없습니다. 키 변경으로 다시 연결하세요.");
+          throw new Error(rowOf(id).message);
+        }
+        const steps = [];
+        try {
+          const accessToken = await token(id, row.environment, creds, steps);
+          const items = [];
+          let accountLabel = `API ${ENVIRONMENTS[row.environment]}`;
+
+          if (id === "kis") {
+            accountLabel = `API ${ENVIRONMENTS[row.environment]} (${maskAccount(creds.cano, creds.productCode)})`;
+            let fk = "", nk = "", trCont = "";
+            for (let page = 0; page < 5; page++) {
+              const { response, body, text } = await call(kisBalanceRequest(row.environment, creds, accessToken, fk, nk, trCont), "주식잔고조회");
+              if (response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+              if (!response.ok || body?.rt_cd !== "0") throw new BrokerError(`주식잔고조회 실패 · ${describe(response.status, body, text)}`);
+              for (const r of (Array.isArray(body.output1) ? body.output1 : [])) {
+                const qty = Number(r.hldg_qty);
+                if (qty > 0) {
+                  items.push({
+                    symbol: String(r.pdno || "").trim(),
+                    name: String(r.prdt_name || r.pdno || "").trim(),
+                    quantity: qty,
+                    avgPrice: Number(r.pchs_avg_pric) || Number(r.prpr) || 1,
+                    currentPrice: Number(r.prpr) || Number(r.pchs_avg_pric) || 1,
+                    currency: "KRW",
+                    fxRate: 1
+                  });
+                }
+              }
+              const nextCont = response.headers.get("tr_cont");
+              fk = String(body.ctx_area_fk100 || "").trim();
+              nk = String(body.ctx_area_nk100 || "").trim();
+              if (!["M", "F"].includes(nextCont) || (!fk && !nk)) break;
+              trCont = "N";
+            }
+          } else if (id === "kiwoom") {
+            const { response, body, text } = await call(kiwoomBalanceRequest(row.environment, accessToken), "계좌평가잔고조회");
+            if (response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+            if (!response.ok || (body?.return_code !== undefined && body.return_code !== 0)) {
+              throw new BrokerError(`계좌평가잔고조회 실패 · ${describe(response.status, body, text)}`);
+            }
+            const list = Array.isArray(body?.acnt_evlt_remn_indv_tot) ? body.acnt_evlt_remn_indv_tot : [];
+            for (const r of list) {
+              const qty = Number(r.rmnd_qty);
+              if (qty > 0) {
+                const symbol = String(r.stk_cd || "").trim().replace(/^A/, "");
+                items.push({
+                  symbol,
+                  name: String(r.stk_nm || symbol).trim(),
+                  quantity: qty,
+                  avgPrice: Math.abs(Number(r.pur_pric)) || Math.abs(Number(r.cur_prc)) || 1,
+                  currentPrice: Math.abs(Number(r.cur_prc)) || Math.abs(Number(r.pur_pric)) || 1,
+                  currency: "KRW",
+                  fxRate: 1
+                });
+              }
+            }
+          } else if (id === "nh") {
+            const acctRes = await call(nhAccountListRequest(row.environment, accessToken), "계좌목록조회");
+            if (acctRes.response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+            if (!acctRes.response.ok || !Array.isArray(acctRes.body?.Output_0)) {
+              throw new BrokerError(`계좌목록조회 실패 · ${describe(acctRes.response.status, acctRes.body, acctRes.text)}`);
+            }
+            const wantTypes = row.environment === "mock" ? ["03"] : ["01", "02"];
+            const chosen = acctRes.body.Output_0.find(a => wantTypes.includes(String(a.acct_type))) || acctRes.body.Output_0[0];
+            if (!chosen?.acct_no) throw new BrokerError("조회 가능한 NH 계좌를 찾지 못했습니다.");
+            const balRes = await call(nhBalanceRequest(row.environment, accessToken, chosen.acct_no), "국내주식잔고조회");
+            if (balRes.response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+            if (!balRes.response.ok || !Array.isArray(balRes.body?.Output_1)) {
+              throw new BrokerError(`국내주식잔고조회 실패 · ${describe(balRes.response.status, balRes.body, balRes.text)}`);
+            }
+            const maskedNh = chosen.acct_no.length >= 4 ? `****${chosen.acct_no.slice(-4)}` : "API";
+            accountLabel = `API ${ENVIRONMENTS[row.environment]} (${maskedNh})`;
+            for (const r of balRes.body.Output_1) {
+              const qty = Number(r.hld_qty ?? r.bal_qty);
+              if (qty > 0) {
+                const symbol = String(r.isu_no || r.stk_cd || "").trim().replace(/^A/, "");
+                items.push({
+                  symbol,
+                  name: String(r.isu_nm || r.stk_nm || symbol).trim(),
+                  quantity: qty,
+                  avgPrice: Number(r.avr_buy_prc ?? r.pchs_avg_prc) || Number(r.cur_prc) || 1,
+                  currentPrice: Number(r.cur_prc) || Number(r.avr_buy_prc ?? r.pchs_avg_prc) || 1,
+                  currency: "KRW",
+                  fxRate: 1
+                });
+              }
+            }
+          }
+
+          const kstDate = new Date(now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
+          const syncResult = syncBrokerHoldings(db, {
+            brokerName: broker.name === "NH투자증권 나무" ? "NH 나무" : broker.name,
+            accountName: accountLabel,
+            items,
+            asOf: kstDate,
+            syncedAt: stamp()
+          });
+          saveRow(id, row.environment, row.accountMasked, "connected", null);
+          return { connection: connection(rowOf(id)), sync: syncResult, steps };
+        } catch (e) {
+          const message = scrub(e.message, creds);
+          saveRow(id, row.environment, row.accountMasked, "error", message);
+          throw new Error(message);
+        }
       });
     }
   };

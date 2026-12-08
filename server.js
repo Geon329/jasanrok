@@ -18,11 +18,12 @@ export function createHandler(db, settings) {
           if(!req.headers.get("content-type")?.startsWith("application/json")) return Response.json({error:"JSON 요청이 필요합니다."},{status:415});
         }
         let result;
-        const broker=url.pathname.match(/^\/api\/settings\/(kis|kiwoom|nh)(?:\/(test|check))?$/);
+        const broker=url.pathname.match(/^\/api\/settings\/(kis|kiwoom|nh)(?:\/(test|check|sync))?$/);
         if(url.pathname==="/api/state"&&req.method==="GET") result=state(db);
         else if(url.pathname==="/api/settings"&&req.method==="GET") result=settings.list();
         else if(broker&&req.method==="POST"&&broker[2]==="test") result=await settings.test(broker[1],await req.json());
         else if(broker&&req.method==="POST"&&broker[2]==="check") result=await settings.check(broker[1]);
+        else if(broker&&req.method==="POST"&&broker[2]==="sync") result=await settings.sync(broker[1]);
         else if(broker&&req.method==="DELETE"&&!broker[2]) result=await settings.disconnect(broker[1]);
         else if(url.pathname==="/api/reset"&&req.method==="POST") {
           if((await req.json()).confirm!=="RESET_FAKE_DATA") throw new Error("초기화 확인이 필요합니다.");

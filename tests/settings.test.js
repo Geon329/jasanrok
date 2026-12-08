@@ -179,4 +179,61 @@ describe("설정 API", () => {
     expect(maskAccount("12345678", "22")).toBe("****5678-22");
     expect(maskAccount(undefined, undefined)).toBeNull();
   });
+
+  test("3사 잔고 동기화(sync): 가짜 데이터 전환 → 다중 증권사 합산 → 초기화 복원", async () => {
+    ctx = setup((url, init) => {
+      if (url.includes("koreainvestment.com") && url.includes("/oauth2/tokenP")) {
+        return json({ access_token: TOKEN, token_type: "Bearer", expires_in: 86400, access_token_token_expired: "2026-12-08 17:00:00" });
+      }
+      if (url.includes("koreainvestment.com") && url.includes("inquire-balance")) {
+        return json({ rt_cd: "0", msg_cd: "KIOK0510", msg1: "ok", output1: [{ pdno: "005930", prdt_name: "삼성전자", hldg_qty: "100", pchs_avg_pric: "60000", prpr: "65000" }], output2: [{ dnca_tot_amt: "500000", tot_evlu_amt: "6500000" }] });
+      }
+      if (url.includes("kiwoom.com") && url.includes("/oauth2/token")) {
+        return json({ return_code: 0, token: "kw_tok", expires_dt: "20261208170000" });
+      }
+      if (url.includes("kiwoom.com") && url.includes("/api/dostk/acnt")) {
+        expect(init.headers["api-id"]).toBe("kt00018");
+        return json({ return_code: 0, acnt_evlt_remn_indv_tot: [{ stk_cd: "A035420", stk_nm: "NAVER", rmnd_qty: "10", pur_pric: "200000", cur_prc: "220000" }] });
+      }
+      if (url.includes("nhplug.com") && url.includes("/oauth2/token")) {
+        return json({ access_token: "nh_tok", expires_in: 86400 });
+      }
+      if (url.includes("moapi.nhplug.com") && url.includes("/n2/acctinfo")) {
+        return json({ rsp_cd: "00000", Output_0: [{ acct_no: "8800123401", acct_type: "03" }] });
+      }
+      if (url.includes("moapi.nhplug.com") && url.includes("/krstock/inquiry/v1/balance")) {
+        return json({ rsp_cd: "00000", Output_1: [{ isu_no: "069500", isu_nm: "KODEX 200", hld_qty: "50", avr_buy_prc: "35000", cur_prc: "38000" }] });
+      }
+      return json({ error: `unexpected ${url}` }, 404);
+    });
+
+    await ctx.send("/api/settings/kis/test", "POST", kisInput);
+    const kisSync = await ctx.send("/api/settings/kis/sync", "POST", {});
+    expect(kisSync.status).toBe(200);
+    expect(kisSync.body.sync.syncedCount).toBe(1);
+    let st = (await ctx.send("/api/state")).body;
+    expect(st.dataMode).toBe("live");
+    expect(st.holdings).toHaveLength(1);
+    expect(st.summary.valueKrw).toBe(6500000);
+
+    await ctx.send("/api/settings/kiwoom/test", "POST", { environment: "real", appKey: KEY, appSecret: SECRET });
+    const kwSync = await ctx.send("/api/settings/kiwoom/sync", "POST", {});
+    expect(kwSync.status).toBe(200);
+    st = (await ctx.send("/api/state")).body;
+    expect(st.holdings).toHaveLength(2);
+    expect(st.summary.valueKrw).toBe(8700000);
+
+    await ctx.send("/api/settings/nh/test", "POST", { environment: "mock", appKey: KEY, appSecret: SECRET });
+    const nhSync = await ctx.send("/api/settings/nh/sync", "POST", {});
+    expect(nhSync.status).toBe(200);
+    st = (await ctx.send("/api/state")).body;
+    expect(st.holdings).toHaveLength(3);
+    expect(st.summary.valueKrw).toBe(10600000);
+
+    const reset = await ctx.send("/api/reset", "POST", { confirm: "RESET_FAKE_DATA" });
+    expect(reset.status).toBe(200);
+    st = (await ctx.send("/api/state")).body;
+    expect(st.dataMode).toBe("fake");
+    expect(st.holdings).toHaveLength(10);
+  });
 });

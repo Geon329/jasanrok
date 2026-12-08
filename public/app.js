@@ -157,6 +157,10 @@ function render() {
     asOfChip.textContent = `기준일 ${dateText(data.asOf)}`;
     asOfChip.hidden = false;
   }
+  const modeLabelEl = $("#data-mode-label");
+  if (modeLabelEl) {
+    modeLabelEl.textContent = data.dataMode === "live" ? "API 동기화 데이터" : "로컬 가짜 데이터";
+  }
 
   const routeChanged = lastRenderedRoute !== route;
   lastRenderedRoute = route;
@@ -206,7 +210,7 @@ function dashboard() {
 
   const usdRate = data.fxRates.find(f => f.currency === "USD")?.rate || 1400;
 
-  return pageHead("대시보드", `${dateText(data.asOf)} 기준 · 가짜 데이터로 자산 현황을 살펴봅니다`, addButton("trades")) +
+  return pageHead("대시보드", `${dateText(data.asOf)} 기준 · ${data.dataMode === "live" ? "연결된 증권사 API 보유잔고 기준" : "가짜 데이터로 자산 현황을 살펴봅니다"}`, addButton("trades")) +
     `<section class="summary" aria-label="자산 요약">
       <div class="stat stat-hero">
         <div>
@@ -655,7 +659,7 @@ function trendPage() {
   const valueDelta = last && first ? last.valueKrw - first.valueKrw : 0;
   const returnDelta = last && first ? last.returnPct - first.returnPct : 0;
   const mobile = innerWidth <= 760;
-  return pageHead("자산 트렌드", "일별 가짜 시세·환율과 거래 원장으로 계산한 자산 변화입니다.") +
+  return pageHead("자산 트렌드", data.dataMode === "live" ? "동기화된 일별 시세·환율과 거래 원장으로 계산한 자산 변화입니다." : "일별 가짜 시세·환율과 거래 원장으로 계산한 자산 변화입니다.") +
     `<section class="panel">
       <div class="section-head">
         <h2>자산의 흐름</h2>
@@ -1011,8 +1015,8 @@ const timeText = value => {
 };
 const brokerOf = id => settings.brokers.find(b => b.id === id);
 function settingsPage() {
-  return pageHead("설정", "증권사 Open API 연결을 테스트하고 관리합니다.") +
-    `<div class="notice">조회 전용 연결이며 주문 기능은 없습니다. 키와 계좌번호는 Windows 자격 증명 관리자에만 저장합니다. 화면의 자산 수치는 계속 가짜 데이터입니다.</div>
+  return pageHead("설정", "증권사 Open API 연결 및 보유잔고 동기화를 관리합니다.") +
+    `<div class="notice">조회 전용 연결이며 주문 기능은 없습니다. 키와 계좌번호는 Windows 자격 증명 관리자에만 저장합니다. 연결 후 아래 <strong>잔고 데이터 가져오기</strong>를 누르면 대시보드에 보유잔고가 반영됩니다.</div>
     <div id="broker-cards" class="broker-grid">${brokerCards()}</div>`;
 }
 function brokerCards() {
@@ -1045,7 +1049,9 @@ function brokerCard(b) {
         ? `<button type="button" class="button check-button${c.status === "error" ? " primary" : ""}" data-check="${b.id}">다시 확인</button><button type="button" class="button" data-connect="${b.id}">키 변경</button><button type="button" class="button danger" data-disconnect="${b.id}">연결 해제</button>`
         : `<button type="button" class="button primary" data-connect="${b.id}">연결하기</button><button type="button" class="button" data-guide="${b.id}">발급 방법 보기</button>`}
     </div>
-    <button type="button" class="button sync-button" disabled>데이터 가져오기 (다음 단계)</button>
+    ${c.status === "connected"
+      ? `<button type="button" class="button primary sync-button" data-sync="${b.id}">잔고 데이터 가져오기</button>`
+      : `<button type="button" class="button sync-button" disabled>연결 후 데이터 가져오기 가능</button>`}
   </section>`;
 }
 function paintSettings(focus) {
@@ -1228,6 +1234,19 @@ content.addEventListener("click", e => {
   if (!target) return;
   if (target.dataset.connect || target.dataset.guide) openConnect(target.dataset.connect || target.dataset.guide, target.dataset.connect ? "form" : "guide");
   if (target.dataset.check) checkBroker(target.dataset.check, target);
+  if (target.dataset.sync) {
+    const id = target.dataset.sync;
+    const broker = brokerOf(id);
+    const desc = data?.dataMode === "live"
+      ? `${broker.name}의 최신 보유잔고를 조회해 해당 계좌 기록을 갱신합니다. (다른 증권사 기록은 유지됩니다.)`
+      : `가짜 체험 데이터를 비우고 ${broker.name} API에서 조회한 실제 보유잔고로 대시보드를 전환합니다. (이후 다른 증권사도 추가로 가져와 합산할 수 있으며, 초기화 버튼으로 언제든 가짜 데이터로 돌아갈 수 있습니다.)`;
+    confirmAction(`${broker.name} 잔고 데이터를 가져올까요?`, desc, "잔고 가져오기", async () => {
+      const res = await api(`settings/${id}/sync`, { method: "POST", body: "{}", timeout: 30000 });
+      location.hash = "#dashboard";
+      await load();
+      announce(`${broker.name} 보유 ${res.sync.syncedCount}종목(${won(res.sync.totalValueKrw)})을 대시보드에 반영했습니다.`);
+    });
+  }
   if (target.dataset.disconnect) {
     const id = target.dataset.disconnect;
     confirmAction(`${brokerOf(id).name} 연결을 해제할까요?`, "Windows 자격 증명 관리자에 저장한 앱키·시크릿과 메모리의 토큰을 지웁니다. 다시 연결하려면 키를 다시 입력해야 합니다.", "연결 해제", async () => {
@@ -1332,7 +1351,7 @@ function confirmAction(title, description, label, action) {
     <h2 id="dialog-title">${title}</h2>
     <p class="dialog-note">${description}</p>
     <p id="form-error" class="error" role="alert"></p>
-    <div class="dialog-actions"><button type="button" class="button" data-close autofocus>취소</button><button type="button" class="button ${label === "가져오기" ? "primary" : "danger"}" id="confirm-action">${label}</button></div>
+    <div class="dialog-actions"><button type="button" class="button" data-close autofocus>취소</button><button type="button" class="button ${["가져오기", "잔고 가져오기"].includes(label) ? "primary" : "danger"}" id="confirm-action">${label}</button></div>
   </form>`;
   editor.showModal();
   editor.querySelector("[data-close]").focus();

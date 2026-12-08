@@ -2149,6 +2149,9 @@ dialog::backdrop {
 
 .sync-button {
   width: 100%;
+}
+
+.sync-button:not(.primary) {
   background: var(--surface-subtle);
   border-color: var(--line);
 }

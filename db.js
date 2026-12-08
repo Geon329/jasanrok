@@ -16,15 +16,39 @@ export function openDb(path = `${import.meta.dir}/data/assets.sqlite`) {
     CREATE TABLE IF NOT EXISTS fx_rates(currency TEXT NOT NULL, date TEXT NOT NULL, rate REAL NOT NULL CHECK(rate>0), PRIMARY KEY(currency,date));
     CREATE INDEX IF NOT EXISTS trades_date ON trades(date,id);
     CREATE INDEX IF NOT EXISTS dividends_date ON dividends(date,id);
-    CREATE TABLE IF NOT EXISTS broker_connections(broker TEXT PRIMARY KEY CHECK(broker IN ('kis','kiwoom','nh')), environment TEXT NOT NULL CHECK(environment IN ('real','mock')), accountMasked TEXT, status TEXT NOT NULL CHECK(status IN ('connected','error')), checkedAt TEXT NOT NULL, message TEXT);`);
+    CREATE TABLE IF NOT EXISTS broker_connections(broker TEXT PRIMARY KEY CHECK(broker IN ('kis','kiwoom','nh')), environment TEXT NOT NULL CHECK(environment IN ('real','mock')), accountMasked TEXT, status TEXT NOT NULL CHECK(status IN ('connected','error')), checkedAt TEXT NOT NULL, message TEXT);
+    CREATE TABLE IF NOT EXISTS app_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);`);
   if (!db.query("SELECT id FROM accounts LIMIT 1").get()) seed(db);
   return db;
+}
+
+function getMeta(db) {
+  const rows = db.query("SELECT key, value FROM app_meta").all();
+  const map = Object.fromEntries(rows.map(r => [r.key, r.value]));
+  return {
+    dataMode: map.dataMode || "fake",
+    asOf: map.asOf || AS_OF,
+    syncedAt: map.syncedAt || null
+  };
+}
+
+function setMeta(db, entries) {
+  const stmt = db.query("INSERT INTO app_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value");
+  for (const [k, v] of Object.entries(entries)) stmt.run(k, String(v));
+}
+
+function guessAssetClass(name, currency) {
+  const isEtf = /KODEX|TIGER|KBSTAR|ACE|SOL|ARIRANG|HANARO|RISE|PLUS|ETF|VOO|SCHD|QQQ|SPY|VTI/i.test(name || "");
+  if (currency !== "KRW") return isEtf ? "해외ETF" : "해외주식";
+  return isEtf ? "국내ETF" : "국내주식";
 }
 
 export function seed(db) {
   db.transaction(() => {
     for (const table of ["trades", "dividends", "daily_prices", "fx_rates", "instruments", "accounts"]) db.run(`DELETE FROM ${table}`);
     db.run("DELETE FROM sqlite_sequence WHERE name IN ('trades','dividends')");
+    db.run("DELETE FROM app_meta");
+    setMeta(db, { dataMode: "fake", asOf: AS_OF, syncedAt: "" });
     const accounts = [[1,"키움증권","종합 위탁"],[2,"한국투자증권","중개형 ISA"],[3,"NH 나무","연금저축"],[4,"한국투자증권","해외주식"]];
     for (const a of accounts) db.query("INSERT INTO accounts VALUES(?,?,?)").run(...a);
     const instruments = [
@@ -83,10 +107,12 @@ export function seed(db) {
 
 function all(db, table) { return db.query(`SELECT * FROM ${table}`).all(); }
 export function state(db) {
+  const meta = getMeta(db);
+  const asOf = meta.asOf;
   const accounts=all(db,"accounts"), instruments=all(db,"instruments"), trades=all(db,"trades"), dividends=all(db,"dividends");
   const prices=all(db,"daily_prices"), fxRates=all(db,"fx_rates");
-  const lastPrices = new Map(prices.filter(p=>p.date===AS_OF).map(p=>[p.instrumentId,p.close]));
-  const lastFx = new Map(fxRates.filter(f=>f.date===AS_OF).map(f=>[f.currency,f.rate]));
+  const lastPrices = new Map(prices.filter(p=>p.date===asOf).map(p=>[p.instrumentId,p.close]));
+  const lastFx = new Map(fxRates.filter(f=>f.date===asOf).map(f=>[f.currency,f.rate]));
   const valued=valuePositions(trades,instruments,lastPrices,lastFx,dividends);
   const summary=totals(valued,dividends);
   const priceByDate = new Map(), fxByDate = new Map();
@@ -100,22 +126,30 @@ export function state(db) {
     while(cursor<ordered.length&&ordered[cursor].date<=date) {used.push(ordered[cursor++]);changed=true;}
     if(changed) held=positions(used);
     if(!held.length) continue;
+    const dayPrices = priceByDate.get(date);
+    const dayFx = fxByDate.get(date);
     const costKrw=held.reduce((s,h)=>s+h.costKrw,0);
-    const valueKrw=held.reduce((s,h)=>s+h.quantity*priceByDate.get(date).get(h.instrumentId)*(instruments.find(i=>i.id===h.instrumentId).currency==="KRW"?1:fxByDate.get(date).get("USD")),0);
+    const valueKrw=held.reduce((s,h)=>{
+      const inst = instruments.find(i=>i.id===h.instrumentId);
+      const px = dayPrices.get(h.instrumentId) ?? lastPrices.get(h.instrumentId) ?? 0;
+      const fx = inst.currency==="KRW" ? 1 : (dayFx?.get(inst.currency) ?? lastFx.get(inst.currency) ?? 1);
+      return s + h.quantity * px * fx;
+    },0);
     trend.push({date,costKrw,valueKrw,returnPct:costKrw?(valueKrw/costKrw-1)*100:0});
   }
   const holdings=valued.filter(h=>h.quantity>0);
   const bonds=holdings.filter(h=>instruments.find(i=>i.id===h.instrumentId).assetClass==="채권").map(h=>{
     const i=instruments.find(i=>i.id===h.instrumentId), schedule=[];
     let date=new Date(`${i.maturityDate}T00:00:00Z`);
-    while(date.toISOString().slice(0,10)>AS_OF) {
+    while(date.toISOString().slice(0,10)>asOf) {
       const d=date.toISOString().slice(0,10);
       schedule.unshift({date:d,interestKrw:h.quantity*i.faceValue*i.couponRate/100*i.couponMonths/12*h.fxRate,principalKrw:d===i.maturityDate?h.quantity*i.faceValue*h.fxRate:0});
       date.setUTCMonth(date.getUTCMonth()-i.couponMonths);
     }
     return {...h,faceValue:i.faceValue,couponRate:i.couponRate,maturityDate:i.maturityDate,nextCouponDate:schedule[0]?.date,schedule};
   });
-  return {asOf:AS_OF,accounts,instruments,trades,dividends,holdings,summary,trend,bonds,fxRates:fxRates.filter(f=>f.date===AS_OF)};
+  const latestFxRows = fxRates.filter(f=>f.date===asOf);
+  return {asOf,dataMode:meta.dataMode,syncedAt:meta.syncedAt,accounts,instruments,trades,dividends,holdings,summary,trend,bonds,fxRates:latestFxRows.length?latestFxRows:[{currency:"USD",date:asOf,rate:1430}]};
 }
 
 const FIELD_LABELS = { accountId: "계좌", instrumentId: "종목", quantity: "수량", price: "단가", fee: "수수료", fxRate: "환율", gross: "세전 금액", tax: "세금" };
@@ -131,7 +165,8 @@ export function validate(db, kind, raw) {
   if(!Number.isInteger(r.accountId)||!db.query("SELECT id FROM accounts WHERE id=?").get(r.accountId)) throw new Error("계좌를 선택하세요.");
   const instrument=db.query("SELECT * FROM instruments WHERE id=?").get(r.instrumentId);
   if(!instrument) throw new Error("종목을 선택하세요.");
-  if(typeof r.date!=="string"||!/^\d{4}-\d{2}-\d{2}$/.test(r.date)||!Number.isFinite(Date.parse(r.date))||new Date(r.date).toISOString().slice(0,10)!==r.date||r.date<START||r.date>AS_OF) throw new Error(`날짜는 ${START} ~ ${AS_OF}의 유효한 날짜여야 합니다.`);
+  const maxDate = getMeta(db).asOf;
+  if(typeof r.date!=="string"||!/^\d{4}-\d{2}-\d{2}$/.test(r.date)||!Number.isFinite(Date.parse(r.date))||new Date(r.date).toISOString().slice(0,10)!==r.date||r.date<START||r.date>maxDate) throw new Error(`날짜는 ${START} ~ ${maxDate}의 유효한 날짜여야 합니다.`);
   if(r.fxRate<=0||r.fxRate>1000000||(instrument.currency==="KRW"&&r.fxRate!==1)) throw new Error("원화 환율은 1, 외화 환율은 0보다 큰 값이어야 합니다.");
   if(kind==="trades") {
     if(!["buy","sell"].includes(r.side)||r.quantity<=0||r.price<=0||r.fee<0||r.fee>r.quantity*r.price||r.quantity*r.price*r.fxRate>1e14) throw new Error("구분·수량·단가·수수료를 확인하세요. 수수료는 거래금액 이하여야 합니다.");
@@ -196,6 +231,71 @@ export function importCsv(db,csv) {
     }
     positions(all(db,"trades"));
     return {ok:true,imported:preview.rows.length,duplicates:preview.duplicates};
+  })();
+}
+
+export function syncBrokerHoldings(db, { brokerName, accountName, items, asOf, syncedAt }) {
+  return db.transaction(() => {
+    const meta = getMeta(db);
+    const prevAsOf = meta.asOf;
+    const effectiveAsOf = asOf && asOf >= START ? asOf : AS_OF;
+    if (meta.dataMode === "fake") {
+      for (const table of ["trades", "dividends", "daily_prices", "fx_rates", "instruments", "accounts"]) db.run(`DELETE FROM ${table}`);
+      db.run("DELETE FROM sqlite_sequence WHERE name IN ('trades','dividends')");
+    }
+
+    // Carry forward existing live instruments' latest prices to effectiveAsOf if date moved
+    if (meta.dataMode === "live" && prevAsOf !== effectiveAsOf) {
+      for (const inst of all(db, "instruments")) {
+        const prevPx = db.query("SELECT close FROM daily_prices WHERE instrumentId=? ORDER BY date DESC LIMIT 1").get(inst.id);
+        if (prevPx) db.query("INSERT OR IGNORE INTO daily_prices(instrumentId, date, close) VALUES(?, ?, ?)").run(inst.id, effectiveAsOf, prevPx.close);
+      }
+      const prevFx = db.query("SELECT rate FROM fx_rates WHERE currency='USD' ORDER BY date DESC LIMIT 1").get();
+      db.query("INSERT OR IGNORE INTO fx_rates(currency, date, rate) VALUES('USD', ?, ?)").run(effectiveAsOf, prevFx?.rate || 1430);
+    }
+
+    let account = db.query("SELECT * FROM accounts WHERE broker=? AND name=?").get(brokerName, accountName);
+    if (!account) {
+      db.query("INSERT INTO accounts(broker, name) VALUES(?, ?)").run(brokerName, accountName);
+      account = db.query("SELECT * FROM accounts WHERE broker=? AND name=?").get(brokerName, accountName);
+    }
+
+    // Replace only this synced account's holdings baseline trades
+    db.query("DELETE FROM trades WHERE accountId=?").run(account.id);
+
+    // Ensure USD fx rate exists for effectiveAsOf
+    db.query("INSERT OR IGNORE INTO fx_rates(currency, date, rate) VALUES('USD', ?, ?)").run(effectiveAsOf, 1430);
+
+    let syncedCount = 0;
+    let totalValueKrw = 0;
+    for (const raw of items) {
+      const symbol = String(raw.symbol || "").trim();
+      const name = String(raw.name || symbol).trim();
+      const currency = raw.currency === "USD" ? "USD" : "KRW";
+      const quantity = Number(raw.quantity);
+      const currentPrice = Number(raw.currentPrice) > 0 ? Number(raw.currentPrice) : Number(raw.avgPrice);
+      const avgPrice = Number(raw.avgPrice) > 0 ? Number(raw.avgPrice) : currentPrice;
+      const fxRate = currency === "KRW" ? 1 : (Number(raw.fxRate) > 0 ? Number(raw.fxRate) : 1430);
+      if (!symbol || !Number.isFinite(quantity) || quantity <= 0 || !Number.isFinite(currentPrice) || currentPrice <= 0) continue;
+
+      let inst = db.query("SELECT * FROM instruments WHERE symbol=?").get(symbol);
+      if (!inst) {
+        const assetClass = raw.assetClass || guessAssetClass(name, currency);
+        db.query("INSERT INTO instruments(symbol, name, assetClass, currency) VALUES(?, ?, ?, ?)").run(symbol, name, assetClass, currency);
+        inst = db.query("SELECT * FROM instruments WHERE symbol=?").get(symbol);
+      }
+      if (currency !== "KRW") {
+        db.query("INSERT INTO fx_rates(currency, date, rate) VALUES(?, ?, ?) ON CONFLICT(currency, date) DO UPDATE SET rate=excluded.rate").run(currency, effectiveAsOf, fxRate);
+      }
+      db.query("INSERT INTO daily_prices(instrumentId, date, close) VALUES(?, ?, ?) ON CONFLICT(instrumentId, date) DO UPDATE SET close=excluded.close").run(inst.id, effectiveAsOf, currentPrice);
+      db.query("INSERT INTO trades(accountId, instrumentId, date, side, quantity, price, fee, fxRate) VALUES(?, ?, ?, 'buy', ?, ?, 0, ?)").run(account.id, inst.id, effectiveAsOf, quantity, avgPrice, fxRate);
+      syncedCount += 1;
+      totalValueKrw += quantity * currentPrice * fxRate;
+    }
+
+    setMeta(db, { dataMode: "live", asOf: effectiveAsOf, syncedAt: syncedAt || new Date().toISOString() });
+    positions(all(db, "trades"));
+    return { brokerName, accountName, syncedCount, totalValueKrw, asOf: effectiveAsOf, syncedAt };
   })();
 }
 
