@@ -16,18 +16,12 @@ const files = [
   "db.js",
   "brokers.js",
   "calculations.js",
-  "README.md",
-  "DESIGN.md",
-  "APP_UI_FRAMEWORK.md",
-  ".gitignore",
   "public/index.html",
   "public/style.css",
   "public/app.js",
   "samples/kiwoom.csv",
   "samples/korea-investment.csv",
-  "samples/nh.csv",
-  "tests/calculations.test.js",
-  "tests/settings.test.js"
+  "samples/nh.csv"
 ];
 
 rmSync(stageRoot, { recursive: true, force: true });
