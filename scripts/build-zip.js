@@ -11,6 +11,10 @@ const files = [
   "읽어주세요.txt",
   "자산록 실행.bat",
   "자산록 실행 (Mac).command",
+  "자동실행 켜기.bat",
+  "자동실행 끄기.bat",
+  "업데이트.bat",
+  "업데이트 (Mac).command",
   "package.json",
   "server.js",
   "db.js",
@@ -28,10 +32,14 @@ rmSync(stageRoot, { recursive: true, force: true });
 rmSync(outZip, { force: true });
 
 // Normalize line endings in source launchers too
-const batPath = join(root, "자산록 실행.bat");
-writeFileSync(batPath, readFileSync(batPath, "utf8").replace(/\r?\n/g, "\r\n"), "utf8");
-const macPath = join(root, "자산록 실행 (Mac).command");
-writeFileSync(macPath, readFileSync(macPath, "utf8").replace(/\r?\n/g, "\n"), "utf8");
+for (const bat of ["자산록 실행.bat", "자동실행 켜기.bat", "자동실행 끄기.bat", "업데이트.bat"]) {
+  const p = join(root, bat);
+  writeFileSync(p, readFileSync(p, "utf8").replace(/\r?\n/g, "\r\n"), "utf8");
+}
+for (const mac of ["자산록 실행 (Mac).command", "업데이트 (Mac).command"]) {
+  const p = join(root, mac);
+  writeFileSync(p, readFileSync(p, "utf8").replace(/\r?\n/g, "\n"), "utf8");
+}
 
 for (const rel of files) {
   const dest = join(stageDir, rel);
