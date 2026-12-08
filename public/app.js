@@ -1085,7 +1085,9 @@ async function checkBroker(id, button) {
   await loadSettings(`[data-check="${id}"]`);
 }
 function openConnect(id, mode) {
-  const b = brokerOf(id), environment = b.connection.environment || "real";
+  const b = brokerOf(id);
+  const envKeys = Array.isArray(b.environments) && b.environments.length ? b.environments : Object.keys(settings.environments);
+  const environment = envKeys.includes(b.connection.environment) ? b.connection.environment : envKeys[0];
   const field = f => `<div class="field"><label for="connect-${f.name}">${html(f.label)}</label><input id="connect-${f.name}" name="${f.name}" type="${f.type}" value="${html(f.value || "")}"${f.pattern ? ` pattern="${f.pattern}" inputmode="${f.inputmode}"` : ""}${f.hint ? ` aria-describedby="hint-${f.name}"` : ""} autocomplete="off" spellcheck="false" required>${f.hint ? `<p class="small muted" id="hint-${f.name}">${html(f.hint)}</p>` : ""}</div>`;
   editor.classList.add("wide");
   editor.innerHTML = `<div class="dialog-head"><h2 id="dialog-title">${html(b.name)} 연결</h2><button type="button" class="button quiet" data-close aria-label="닫기" title="닫기">${icon("close")}</button></div>
@@ -1101,7 +1103,7 @@ function openConnect(id, mode) {
       <form id="connect-form" class="connect-form" aria-labelledby="connect-title" autocomplete="off">
         <h3 id="connect-title">연결하기</h3>
         ${b.fields.map(field).join("")}
-        <div class="field"><label for="connect-environment">환경</label><select id="connect-environment" name="environment" aria-describedby="hint-environment">${Object.entries(settings.environments).map(([key, label]) => `<option value="${key}"${key === environment ? " selected" : ""}>${label}</option>`).join("")}</select><p class="small muted" id="hint-environment">${html(b.environmentHint)}</p></div>
+        <div class="field"><label for="connect-environment">환경</label><select id="connect-environment" name="environment" aria-describedby="hint-environment">${envKeys.map(key => `<option value="${key}"${key === environment ? " selected" : ""}>${settings.environments[key]}</option>`).join("")}</select><p class="small muted" id="hint-environment">${html(b.environmentHint)}</p></div>
         <p class="small muted">연결 테스트: ${html(b.testSummary)}. 성공하면 키를 Windows 자격 증명 관리자에 저장하고, 실패하면 저장하지 않습니다.</p>
         <div id="connect-result" aria-live="polite"></div>
         <div class="dialog-actions"><button type="button" class="button" data-close>닫기</button><button class="button primary" id="connect-test">연결 테스트</button></div>

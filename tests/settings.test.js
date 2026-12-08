@@ -52,6 +52,13 @@ describe("증권사별 토큰 요청", () => {
       expect(init.body).toBeUndefined();
     }
   });
+  test("토스증권: openapi.tossinvest.com /oauth2/token, form-urlencoded client_id·client_secret", () => {
+    const req = tokenRequest("toss", "real", creds);
+    expect(req.url).toBe("https://openapi.tossinvest.com/oauth2/token");
+    expect(req.init.method).toBe("POST");
+    expect(req.init.headers["Content-Type"]).toBe("application/x-www-form-urlencoded");
+    expect(Object.fromEntries(new URLSearchParams(req.init.body))).toEqual({ grant_type: "client_credentials", client_id: KEY, client_secret: SECRET });
+  });
   test("KIS 잔고조회는 GET, 실전 TTTC8434R / 모의 VTTC8434R", () => {
     const creds2 = { ...creds, cano: CANO, productCode: "01" };
     const real = kisBalanceRequest("real", creds2, TOKEN), mock = kisBalanceRequest("mock", creds2, TOKEN);
@@ -75,10 +82,10 @@ describe("설정 API", () => {
   let ctx;
   beforeEach(() => { ctx = setup(kisOk); });
 
-  test("처음에는 세 증권사 모두 연결 안 됨, 응답에 비밀값 없음", async () => {
+  test("처음에는 네 증권사 모두 연결 안 됨, 응답에 비밀값 없음", async () => {
     const { status, body } = await ctx.send("/api/settings");
     expect(status).toBe(200);
-    expect(body.brokers.map(b => [b.id, b.connection.status])).toEqual([["kis", "none"], ["kiwoom", "none"], ["nh", "none"]]);
+    expect(body.brokers.map(b => [b.id, b.connection.status])).toEqual([["kis", "none"], ["kiwoom", "none"], ["nh", "none"], ["toss", "none"]]);
   });
 
   test("KIS 연결 테스트 성공: 마스킹 계좌, 읽은 잔고, 비밀값은 저장소에만", async () => {
@@ -235,5 +242,52 @@ describe("설정 API", () => {
     st = (await ctx.send("/api/state")).body;
     expect(st.dataMode).toBe("fake");
     expect(st.holdings).toHaveLength(10);
+  });
+
+  test("토스증권 연결 테스트·실전 전용 검증·국내+미국 혼합 잔고 + 실시간 환율 동기화", async () => {
+    ctx = setup((url, init) => {
+      if (url === "https://openapi.tossinvest.com/oauth2/token") {
+        return json({ access_token: "toss_tok_1234", token_type: "Bearer", expires_in: 86400 });
+      }
+      if (url === "https://openapi.tossinvest.com/api/v1/accounts") {
+        expect(init.headers.Authorization).toBe("Bearer toss_tok_1234");
+        return json({ result: [{ accountNo: "12345678901", accountSeq: 7, accountType: "BROKERAGE" }] });
+      }
+      if (url === "https://openapi.tossinvest.com/api/v1/holdings") {
+        expect(init.headers["X-Tossinvest-Account"]).toBe("7");
+        return json({
+          result: {
+            items: [
+              { symbol: "005930", name: "삼성전자", marketCountry: "KR", currency: "KRW", quantity: "10", lastPrice: "70000", averagePurchasePrice: "65000" },
+              { symbol: "AAPL", name: "Apple Inc.", marketCountry: "US", currency: "USD", quantity: "2", lastPrice: "200", averagePurchasePrice: "180" }
+            ]
+          }
+        });
+      }
+      if (url === "https://openapi.tossinvest.com/api/v1/exchange-rate") {
+        return json({ result: { baseCurrency: "USD", quoteCurrency: "KRW", rate: "1400", midRate: "1398" } });
+      }
+      return json({ error: `unexpected ${url}` }, 404);
+    });
+
+    const mockReject = await ctx.send("/api/settings/toss/test", "POST", { environment: "mock", appKey: KEY, appSecret: SECRET });
+    expect(mockReject.status).toBe(400);
+    expect(mockReject.body.error).toContain("실전 환경만 지원");
+
+    const conn = await ctx.send("/api/settings/toss/test", "POST", { environment: "real", appKey: KEY, appSecret: SECRET });
+    expect(conn.status).toBe(200);
+    expect(conn.body.connection).toMatchObject({ status: "connected", environment: "real", accountMasked: "****8901" });
+    expect(conn.body.steps.map(s => s.label)).toEqual(["접근토큰 발급", "계좌 조회"]);
+    expect(leaks(conn.text)).toEqual([]);
+
+    const sync = await ctx.send("/api/settings/toss/sync", "POST", {});
+    expect(sync.status).toBe(200);
+    expect(sync.body.sync.syncedCount).toBe(2);
+    const st = (await ctx.send("/api/state")).body;
+    expect(st.dataMode).toBe("live");
+    expect(st.holdings).toHaveLength(2);
+    // 삼성전자 10 * 70,000 = 700,000 + AAPL 2 * 200 * 1,400 = 560,000 => 1,260,000원
+    expect(st.summary.valueKrw).toBe(1260000);
+    expect(st.instruments.find(i => i.symbol === "AAPL")?.assetClass).toBe("해외주식");
   });
 });

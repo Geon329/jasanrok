@@ -10,7 +10,9 @@ const BASE = {
   kis: { real: "https://openapi.koreainvestment.com:9443", mock: "https://openapivts.koreainvestment.com:29443" },
   kiwoom: { real: "https://api.kiwoom.com", mock: "https://mockapi.kiwoom.com" },
   // NH 접근토큰은 운영 서버에서만 발급하고 모의 호출에도 같은 토큰을 쓴다.
-  nh: { real: "https://api.nhplug.com:8443", mock: "https://api.nhplug.com:8443" }
+  nh: { real: "https://api.nhplug.com:8443", mock: "https://api.nhplug.com:8443" },
+  // 토스증권 Open API: 실전 단일 서버 (https://developers.tossinvest.com)
+  toss: { real: "https://openapi.tossinvest.com" }
 };
 const NH_DATA_BASE = { real: "https://api.nhplug.com:8443", mock: "https://moapi.nhplug.com:8443" };
 
@@ -102,6 +104,32 @@ export const BROKERS = [
       ["API 신청", "https://www.nhplug.com/apply"],
       ["공식 문서 인덱스", "https://www.nhplug.com/llms.txt"]
     ]
+  },
+  {
+    id: "toss", name: "토스증권", service: "Toss Securities Open API (REST)",
+    environments: ["real"],
+    needs: "클라이언트 ID · 클라이언트 시크릿 · 허용 IP 등록",
+    testSummary: "접근토큰 발급 + 계좌 조회 1회",
+    fields: [keyField("클라이언트 ID (Client ID)"), secretField("클라이언트 시크릿 (Client Secret)")],
+    environmentHint: "토스증권 Open API는 실전 서버(openapi.tossinvest.com) 단일 환경만 제공합니다.",
+    steps: [
+      "토스증권 종합매매 계좌를 준비합니다. (자녀 계좌 등 일부 계좌는 제외될 수 있습니다.)",
+      "PC 웹 토스증권(WTS)에 로그인한 뒤 설정 > Open API 메뉴에서 이용 신청 및 약관 동의를 진행합니다.",
+      "클라이언트 ID(client_id)와 클라이언트 시크릿(client_secret)을 발급받습니다. 시크릿은 외부에 노출되지 않도록 안전하게 보관하세요.",
+      "Open API 설정 화면에서 이 앱을 실행할 PC의 공인 IP를 허용 IP 목록에 등록합니다. 미등록 IP는 403 오류로 차단됩니다.",
+      "연결하기 양식에 클라이언트 ID와 클라이언트 시크릿을 입력하고 연결 테스트를 누릅니다."
+    ],
+    notes: [
+      "접근토큰은 24시간 유효하며 클라이언트당 1개만 유지됩니다. 새 토큰을 발급하면 이전 토큰은 즉시 무효화되므로, 이 앱은 토큰을 메모리에 캐싱해 만료 전까지 재사용합니다.",
+      "국내(KRX·NXT) 주식·ETF와 미국(USD) 주식·ETF 보유잔고를 한 번에 동기화하며, 미국주식 원화 환산에는 토스증권 환율 API(/api/v1/exchange-rate)를 사용합니다.",
+      "가정용 회선처럼 공인 IP가 바뀌는 환경에서는 IP가 변경될 때마다 WTS Open API 허용 IP 목록을 갱신해야 합니다.",
+      "API로 제공받은 데이터는 투자자 본인 목적에 한해 이용해야 하며 제3자 배포·상업적 이용은 금지됩니다."
+    ],
+    links: [
+      ["토스증권 Open API 문서", "https://developers.tossinvest.com/docs"],
+      ["자주 묻는 질문 (FAQ)", "https://developers.tossinvest.com/docs/faq"],
+      ["토스증권 WTS", "https://www.tossinvest.com"]
+    ]
   }
 ];
 const byId = Object.fromEntries(BROKERS.map(b => [b.id, b]));
@@ -111,6 +139,10 @@ export function tokenRequest(broker, environment, creds) {
   const base = BASE[broker][environment];
   if (broker === "kis") return { url: `${base}/oauth2/tokenP`, init: { method: "POST", headers: { "Content-Type": "application/json; charset=utf-8" }, body: JSON.stringify({ grant_type: "client_credentials", appkey: creds.appKey, appsecret: creds.appSecret }) } };
   if (broker === "kiwoom") return { url: `${base}/oauth2/token`, init: { method: "POST", headers: { "Content-Type": "application/json;charset=UTF-8" }, body: JSON.stringify({ grant_type: "client_credentials", appkey: creds.appKey, secretkey: creds.appSecret }) } };
+  if (broker === "toss") {
+    const form = new URLSearchParams({ grant_type: "client_credentials", client_id: creds.appKey, client_secret: creds.appSecret });
+    return { url: `${base}/oauth2/token`, init: { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: form.toString() } };
+  }
   const query = new URLSearchParams({ appkey: creds.appKey, appsecretkey: creds.appSecret, grant_type: "client_credentials", scope: "oob" });
   return { url: `${base}/oauth2/token?${query}`, init: { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" } } };
 }
@@ -146,6 +178,26 @@ export function nhBalanceRequest(environment, token, actNo) {
   return {
     url: `${NH_DATA_BASE[environment]}/krstock/inquiry/v1/balance`,
     init: { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: JSON.stringify({ Input_0: { act_no: actNo } }) }
+  };
+}
+
+// 토스증권 Open API 계좌·보유종목·환율 조회: GET /api/v1/accounts, /api/v1/holdings, /api/v1/exchange-rate
+export function tossAccountsRequest(token) {
+  return {
+    url: `${BASE.toss.real}/api/v1/accounts`,
+    init: { method: "GET", headers: { Authorization: `Bearer ${token}` } }
+  };
+}
+export function tossHoldingsRequest(token, accountSeq) {
+  return {
+    url: `${BASE.toss.real}/api/v1/holdings`,
+    init: { method: "GET", headers: { Authorization: `Bearer ${token}`, "X-Tossinvest-Account": String(accountSeq) } }
+  };
+}
+export function tossExchangeRateRequest(token) {
+  return {
+    url: `${BASE.toss.real}/api/v1/exchange-rate`,
+    init: { method: "GET", headers: { Authorization: `Bearer ${token}` } }
   };
 }
 
@@ -212,6 +264,7 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
 
   async function verify(id, environment, creds) {
     const steps = [];
+    let accountMasked = maskAccount(creds.cano, creds.productCode);
     const accessToken = await token(id, environment, creds, steps);
     if (id === "kis") {
       const { response, body, text } = await call(kisBalanceRequest(environment, creds, accessToken), "주식잔고조회");
@@ -223,8 +276,15 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
       if (sum?.dnca_tot_amt !== undefined) parts.push(`예수금총금액 ${won(sum.dnca_tot_amt)}`);
       if (sum?.tot_evlu_amt !== undefined) parts.push(`총평가금액 ${won(sum.tot_evlu_amt)}`);
       steps.push({ label: "주식잔고조회", detail: parts.join(" · ") });
+    } else if (id === "toss") {
+      const { response, body, text } = await call(tossAccountsRequest(accessToken), "계좌 목록 조회");
+      if (response.status === 401) tokens.delete(tokenKey(id, environment, creds));
+      if (!response.ok || !Array.isArray(body?.result)) throw new BrokerError(`계좌 목록 조회 실패 · ${describe(response.status, body, text)}`);
+      const chosen = body.result.find(a => a.accountType === "BROKERAGE") || body.result[0];
+      if (chosen?.accountNo) accountMasked = `****${String(chosen.accountNo).slice(-4)}`;
+      steps.push({ label: "계좌 조회", detail: `연동 계좌 ${body.result.length}개${accountMasked ? ` (${accountMasked})` : ""}` });
     }
-    return steps;
+    return { steps, accountMasked };
   }
 
   async function guarded(id, task) {
@@ -241,6 +301,7 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
     if (!raw || typeof raw !== "object") throw new Error("입력값을 확인하세요.");
     const environment = raw.environment;
     if (!ENVIRONMENTS[environment]) throw new Error("환경(실전/모의)을 선택하세요.");
+    if (broker.environments && !broker.environments.includes(environment)) throw new Error(`${broker.name}은 실전 환경만 지원합니다.`);
     const creds = {};
     for (const field of broker.fields) {
       const value = typeof raw[field.name] === "string" ? raw[field.name].trim() : "";
@@ -258,14 +319,14 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
     test(id, raw) {
       return guarded(id, async broker => {
         const { environment, creds } = readInput(broker, raw);
-        let steps;
-        try { steps = await verify(id, environment, creds); }
+        let verified;
+        try { verified = await verify(id, environment, creds); }
         catch (e) { throw new Error(scrub(e.message, creds)); }
         try { await secrets.set({ service: SERVICE, name: `broker:${id}`, value: JSON.stringify(creds) }); }
         catch (e) { throw new Error(scrub(`연결은 확인했지만 키를 자격 증명 관리자에 저장하지 못했습니다 · ${e.message}`, creds)); }
         for (const key of tokens.keys()) if (key.startsWith(`${id}:`) && key !== tokenKey(id, environment, creds)) tokens.delete(key);
-        saveRow(id, environment, maskAccount(creds.cano, creds.productCode), "connected", null);
-        return { connection: connection(rowOf(id)), steps };
+        saveRow(id, environment, verified.accountMasked, "connected", null);
+        return { connection: connection(rowOf(id)), steps: verified.steps };
       });
     },
     check(id) {
@@ -280,9 +341,9 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
           throw new Error(rowOf(id).message);
         }
         try {
-          const steps = await verify(id, row.environment, creds);
-          saveRow(id, row.environment, row.accountMasked, "connected", null);
-          return { connection: connection(rowOf(id)), steps };
+          const verified = await verify(id, row.environment, creds);
+          saveRow(id, row.environment, verified.accountMasked || row.accountMasked, "connected", null);
+          return { connection: connection(rowOf(id)), steps: verified.steps };
         } catch (e) {
           const message = scrub(e.message, creds);
           saveRow(id, row.environment, row.accountMasked, "error", message);
@@ -393,6 +454,47 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
                   currentPrice: Number(r.cur_prc) || Number(r.avr_buy_prc ?? r.pchs_avg_prc) || 1,
                   currency: "KRW",
                   fxRate: 1
+                });
+              }
+            }
+          } else if (id === "toss") {
+            const acctRes = await call(tossAccountsRequest(accessToken), "계좌 목록 조회");
+            if (acctRes.response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+            if (!acctRes.response.ok || !Array.isArray(acctRes.body?.result)) {
+              throw new BrokerError(`계좌 목록 조회 실패 · ${describe(acctRes.response.status, acctRes.body, acctRes.text)}`);
+            }
+            const chosen = acctRes.body.result.find(a => a.accountType === "BROKERAGE") || acctRes.body.result[0];
+            if (!chosen?.accountSeq) throw new BrokerError("조회 가능한 토스증권 계좌를 찾지 못했습니다.");
+            const holdRes = await call(tossHoldingsRequest(accessToken, chosen.accountSeq), "보유 주식 조회");
+            if (holdRes.response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+            if (!holdRes.response.ok || !holdRes.body?.result) {
+              throw new BrokerError(`보유 주식 조회 실패 · ${describe(holdRes.response.status, holdRes.body, holdRes.text)}`);
+            }
+            const rawItems = Array.isArray(holdRes.body.result.items) ? holdRes.body.result.items : [];
+            const hasUsd = rawItems.some(r => Number(r.quantity) > 0 && (r.currency === "USD" || r.marketCountry === "US"));
+            let usdRate = 1430;
+            if (hasUsd) {
+              try {
+                const fxRes = await call(tossExchangeRateRequest(accessToken), "환율 조회");
+                const parsedRate = Number(fxRes.body?.result?.rate || fxRes.body?.result?.midRate);
+                if (fxRes.response.ok && parsedRate > 0) usdRate = parsedRate;
+              } catch {}
+            }
+            const maskedToss = chosen.accountNo ? `****${String(chosen.accountNo).slice(-4)}` : "API";
+            accountLabel = `API 실전 (${maskedToss})`;
+            for (const r of rawItems) {
+              const qty = Number(r.quantity);
+              if (qty > 0) {
+                const symbol = String(r.symbol || "").trim();
+                const currency = (r.currency === "USD" || r.marketCountry === "US") ? "USD" : "KRW";
+                items.push({
+                  symbol,
+                  name: String(r.name || symbol).trim(),
+                  quantity: qty,
+                  avgPrice: Number(r.averagePurchasePrice) || Number(r.lastPrice) || 1,
+                  currentPrice: Number(r.lastPrice) || Number(r.averagePurchasePrice) || 1,
+                  currency,
+                  fxRate: currency === "USD" ? usdRate : 1
                 });
               }
             }
