@@ -324,4 +324,66 @@ describe("설정 API", () => {
     expect((await ctx.send("/api/state")).body.summary.valueKrw).toBe(720000);
     expect(ctx.calls.filter(c => c.url.includes("/oauth2/")).length).toBe(1);
   });
+
+  test("매수 / 매도 자동 기록: 설정 저장, 한투·토스 체결 수집, 중복 방지 및 초기화", async () => {
+    ctx = setup(url => {
+      if (url.includes("koreainvestment.com") && url.includes("/oauth2/tokenP")) {
+        return json({ access_token: TOKEN, token_type: "Bearer", expires_in: 86400, access_token_token_expired: "2026-12-08 17:00:00" });
+      }
+      if (url.includes("koreainvestment.com") && url.includes("inquire-balance")) {
+        return json({ rt_cd: "0", msg_cd: "KIOK0510", msg1: "ok", output1: [{ pdno: "005930", prdt_name: "삼성전자", hldg_qty: "5", pchs_avg_pric: "70000", prpr: "71000" }], output2: [{ dnca_tot_amt: "0", tot_evlu_amt: "355000" }] });
+      }
+      if (url.includes("koreainvestment.com") && url.includes("inquire-daily-ccld")) {
+        return json({
+          rt_cd: "0", msg_cd: "KIOK0510", msg1: "ok",
+          output1: [
+            { ord_dt: "20261205", odno: "000101", sll_buy_dvsn_cd: "02", pdno: "005930", prdt_name: "삼성전자", tot_ccld_qty: "10", avg_prvs: "70000" },
+            { ord_dt: "20261206", odno: "000102", sll_buy_dvsn_cd: "01", pdno: "005930", prdt_name: "삼성전자", tot_ccld_qty: "5", avg_prvs: "72000" }
+          ]
+        });
+      }
+      if (url === "https://openapi.tossinvest.com/oauth2/token") {
+        return json({ access_token: "toss_tok_99", token_type: "Bearer", expires_in: 86400 });
+      }
+      if (url === "https://openapi.tossinvest.com/api/v1/accounts") {
+        return json({ result: [{ accountNo: "99998888777", accountSeq: 2, accountType: "BROKERAGE" }] });
+      }
+      if (url.startsWith("https://openapi.tossinvest.com/api/v1/transactions")) {
+        return json({
+          result: {
+            transactions: [
+              { transactionType: "BUY", marketCountry: "US", currency: "USD", symbol: "AAPL", quantity: "2", filledPrice: "200", commission: "0.5", tax: "0", exchangeRate: "1400", transactionTime: "2026-12-07T06:30:00+09:00", isCancellation: false },
+              { transactionType: "SELL", marketCountry: "US", currency: "USD", symbol: "AAPL", quantity: "1", filledPrice: "210", commission: "0.2", tax: "0", exchangeRate: "1400", transactionTime: "2026-12-07T07:00:00+09:00", isCancellation: true }
+            ]
+          }
+        });
+      }
+      return json({ error: `unexpected ${url}` }, 404);
+    });
+
+    const cfg = await ctx.send("/api/settings/trade-sync", "POST", { enabled: true, days: 90 });
+    expect(cfg.status).toBe(200);
+    expect(cfg.body).toEqual({ autoTradeSync: true, tradeSyncDays: 90 });
+    expect((await ctx.send("/api/settings/trade-sync", "POST", { days: 180 })).status).toBe(400);
+
+    await ctx.send("/api/settings/kis/test", "POST", kisInput);
+    await ctx.send("/api/settings/toss/test", "POST", { environment: "real", appKey: KEY, appSecret: SECRET });
+
+    // 1차 수집: 한투 매수1+매도1 + 토스 매수1(취소 1건 제외) = 총 3건
+    const first = await ctx.send("/api/settings/sync-trades", "POST", {});
+    expect(first.status).toBe(200);
+    expect(first.body.totalInserted).toBe(3);
+    expect(first.body.totalBuy).toBe(2);
+    expect(first.body.totalSell).toBe(1);
+
+    // 2차 재수집: 중복 0건 추가
+    const second = await ctx.send("/api/settings/sync-trades", "POST", {});
+    expect(second.status).toBe(200);
+    expect(second.body.totalInserted).toBe(0);
+
+    const st = (await ctx.send("/api/state")).body;
+    expect(st.apiExecutions).toHaveLength(3);
+    expect(st.apiExecutions.some(e => e.symbol === "AAPL" && e.side === "buy")).toBe(true);
+    expect(st.apiExecutions.some(e => e.symbol === "005930" && e.side === "sell")).toBe(true);
+  });
 });

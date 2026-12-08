@@ -2050,33 +2050,54 @@ dialog::backdrop {
 @keyframes spin {
   to { transform: rotate(360deg); }
 }
+.settings-subheading {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ink-2);
+  margin: var(--s5) 0 var(--s2);
+  letter-spacing: -0.015em;
+}
 .autosync-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--s4);
-  margin-top: var(--s4);
   padding: var(--s4) var(--s5);
 }
 .autosync-info {
   min-width: 0;
 }
-.autosync-info h2 {
+.autosync-info h3 {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
   font-size: 16px;
-  margin-bottom: 4px;
+  font-weight: 700;
+  margin: 0 0 4px;
 }
 .autosync-controls {
   display: flex;
   align-items: center;
   gap: var(--s2);
   flex-shrink: 0;
+  flex-wrap: wrap;
 }
 .autosync-controls select {
   width: auto;
-  min-width: 132px;
+  min-width: 124px;
   height: 40px;
+  padding-top: 0;
+  padding-bottom: 0;
+  line-height: 38px;
+}
+.api-exec-panel {
+  margin-bottom: var(--s4);
 }
 @media (max-width: 760px) {
+  .settings-subheading {
+    margin: var(--s4) 0 var(--s2);
+  }
   .autosync-bar {
     flex-direction: column;
     align-items: stretch;
@@ -2085,8 +2106,10 @@ dialog::backdrop {
   .autosync-controls {
     width: 100%;
   }
-  .autosync-controls select {
-    flex: 1;
+  .autosync-controls select,
+  .autosync-controls .button {
+    flex: 1 1 auto;
+    justify-content: center;
   }
   .head-actions {
     width: 100%;
@@ -2101,7 +2124,7 @@ dialog::backdrop {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--s5);
-  margin-top: var(--s5);
+  margin-top: 0;
 }
 
 .broker-grid > .empty {

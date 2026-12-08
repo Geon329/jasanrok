@@ -1,4 +1,4 @@
-import { openDb, state, mutate, previewCsv, importCsv, seed, setAutoSyncMinutes } from "./db.js";
+import { openDb, state, mutate, previewCsv, importCsv, seed, setAutoSyncMinutes, setTradeSyncConfig } from "./db.js";
 import { createSettings } from "./brokers.js";
 const assets = {
   "/": "public/index.html", "/app.js": "public/app.js", "/style.css": "public/style.css",
@@ -18,14 +18,17 @@ export function createHandler(db, settings) {
           if(!req.headers.get("content-type")?.startsWith("application/json")) return Response.json({error:"JSON 요청이 필요합니다."},{status:415});
         }
         let result;
-        const broker=url.pathname.match(/^\/api\/settings\/(kis|kiwoom|nh|toss)(?:\/(test|check|sync))?$/);
+        const broker=url.pathname.match(/^\/api\/settings\/(kis|kiwoom|nh|toss)(?:\/(test|check|sync|sync-trades))?$/);
         if(url.pathname==="/api/state"&&req.method==="GET") result=state(db);
         else if(url.pathname==="/api/settings"&&req.method==="GET") result=settings.list();
         else if(url.pathname==="/api/settings/sync-all"&&req.method==="POST") result=await settings.syncAll();
+        else if(url.pathname==="/api/settings/sync-trades"&&req.method==="POST") result=await settings.syncTradesAll();
         else if(url.pathname==="/api/settings/auto-sync"&&req.method==="POST") result=setAutoSyncMinutes(db,(await req.json()).minutes);
+        else if(url.pathname==="/api/settings/trade-sync"&&req.method==="POST") result=setTradeSyncConfig(db,await req.json());
         else if(broker&&req.method==="POST"&&broker[2]==="test") result=await settings.test(broker[1],await req.json());
         else if(broker&&req.method==="POST"&&broker[2]==="check") result=await settings.check(broker[1]);
         else if(broker&&req.method==="POST"&&broker[2]==="sync") result=await settings.sync(broker[1]);
+        else if(broker&&req.method==="POST"&&broker[2]==="sync-trades") result=await settings.syncTrades(broker[1]);
         else if(broker&&req.method==="DELETE"&&!broker[2]) result=await settings.disconnect(broker[1]);
         else if(url.pathname==="/api/reset"&&req.method==="POST") {
           if((await req.json()).confirm!=="RESET_FAKE_DATA") throw new Error("초기화 확인이 필요합니다.");

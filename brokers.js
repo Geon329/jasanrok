@@ -1,6 +1,6 @@
 // 증권사 Open API 연결: 토큰 발급과 조회 전용 잔고 동기화. 매매 기능은 넣지 않는다.
 // 앱키·시크릿·계좌번호 전체는 OS 자격 증명 저장소(Bun.secrets)에만, 토큰은 메모리에만 둔다.
-import { syncBrokerHoldings } from "./db.js";
+import { syncBrokerHoldings, getTradeSyncConfig, upsertBrokerExecutions } from "./db.js";
 const SERVICE = "jasanrok";
 const TIMEOUT_MS = 10000;
 const REUSE_MARGIN_MS = 60000;
@@ -198,6 +198,64 @@ export function tossExchangeRateRequest(token) {
   return {
     url: `${BASE.toss.real}/api/v1/exchange-rate`,
     init: { method: "GET", headers: { Authorization: `Bearer ${token}` } }
+  };
+}
+
+// 4사 기간별 매수/매도 체결내역 조회 (조회 전용)
+export function kisExecutionsRequest(environment, creds, token, startYmd, endYmd, fk100 = "", nk100 = "", trCont = "") {
+  const query = new URLSearchParams({
+    CANO: creds.cano,
+    ACNT_PRDT_CD: creds.productCode,
+    INQR_STRT_DT: startYmd,
+    INQR_END_DT: endYmd,
+    SLL_BUY_DVSN_CD: "00",
+    INQR_DVSN: "00",
+    PDNO: "",
+    CCLD_DVSN: "01",
+    ORD_GNO_BRNO: "",
+    ODNO: "",
+    INQR_DVSN_3: "00",
+    INQR_DVSN_1: "",
+    CTX_AREA_FK100: fk100,
+    CTX_AREA_NK100: nk100,
+    EXCG_ID_DVSN_CD: "ALL"
+  });
+  const headers = {
+    "Content-Type": "application/json; charset=utf-8",
+    authorization: `Bearer ${token}`,
+    appkey: creds.appKey,
+    appsecret: creds.appSecret,
+    tr_id: environment === "real" ? "TTTC0081R" : "VTTC0081R",
+    custtype: "P"
+  };
+  if (trCont) headers.tr_cont = trCont;
+  return { url: `${BASE.kis[environment]}/uapi/domestic-stock/v1/trading/inquire-daily-ccld?${query}`, init: { method: "GET", headers } };
+}
+export function kiwoomExecutionsRequest(environment, token, startYmd, endYmd) {
+  return {
+    url: `${BASE.kiwoom[environment]}/api/dostk/acnt`,
+    init: {
+      method: "POST",
+      headers: { "Content-Type": "application/json;charset=UTF-8", authorization: `Bearer ${token}`, "api-id": "kt00015" },
+      body: JSON.stringify({ strt_dt: startYmd, end_dt: endYmd, tp: "3", gds_tp: "1", dmst_stex_tp: "KRX" })
+    }
+  };
+}
+export function nhExecutionsRequest(environment, token, actNo, startYmd, endYmd) {
+  return {
+    url: `${NH_DATA_BASE[environment]}/common/inquiry/v1/totalTransaction`,
+    init: {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ Input_0: { act_no: actNo, strt_dt: startYmd, end_dt: endYmd, trd_tp: "03" } })
+    }
+  };
+}
+export function tossTransactionsRequest(token, accountSeq, fromDate, toDate) {
+  const query = new URLSearchParams({ transactionTypes: "BUY,SELL", from: fromDate, to: toDate, limit: "100" });
+  return {
+    url: `${BASE.toss.real}/api/v1/transactions?${query}`,
+    init: { method: "GET", headers: { Authorization: `Bearer ${token}`, "X-Tossinvest-Account": String(accountSeq) } }
   };
 }
 
@@ -520,21 +578,227 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
     async syncAll() {
       const rows = db.query("SELECT broker FROM broker_connections WHERE status='connected'").all();
       if (!rows.length) throw new Error("연결된 증권사가 없습니다. 설정에서 먼저 증권사를 연결하세요.");
+      const { autoTradeSync } = getTradeSyncConfig(db);
       const results = [];
-      let totalSynced = 0;
+      let totalSynced = 0, totalTradesInserted = 0;
       for (const r of rows) {
         const name = byId[r.broker]?.name || r.broker;
         try {
           const res = await serviceApi.sync(r.broker);
           totalSynced += res.sync.syncedCount;
-          results.push({ broker: r.broker, name, ok: true, syncedCount: res.sync.syncedCount, totalValueKrw: res.sync.totalValueKrw });
+          let tradesInserted = 0;
+          if (autoTradeSync) {
+            try {
+              const tRes = await serviceApi.syncTrades(r.broker);
+              tradesInserted = tRes.inserted || 0;
+              totalTradesInserted += tradesInserted;
+            } catch {}
+          }
+          results.push({ broker: r.broker, name, ok: true, syncedCount: res.sync.syncedCount, totalValueKrw: res.sync.totalValueKrw, tradesInserted });
         } catch (e) {
           results.push({ broker: r.broker, name, ok: false, error: e.message });
         }
       }
       const okCount = results.filter(r => r.ok).length;
       if (!okCount) throw new Error(results.map(r => `${r.name}: ${r.error}`).join(" / "));
-      return { ok: true, syncedAt: stamp(), okCount, totalBrokers: rows.length, totalSynced, results };
+      return { ok: true, syncedAt: stamp(), okCount, totalBrokers: rows.length, totalSynced, totalTradesInserted, results };
+    },
+    syncTrades(id) {
+      return guarded(id, async broker => {
+        const row = rowOf(id);
+        if (!row) throw new Error("저장된 연결이 없습니다. 먼저 연결하기를 완료하세요.");
+        let creds;
+        try { creds = JSON.parse(await secrets.get({ service: SERVICE, name: `broker:${id}` }) ?? "null"); }
+        catch (e) { throw new Error(`자격 증명 관리자를 읽지 못했습니다 · ${e.message}`); }
+        if (!creds) throw new Error("자격 증명 관리자에 저장된 키가 없습니다. 키 변경으로 다시 연결하세요.");
+        const { tradeSyncDays } = getTradeSyncConfig(db);
+        const endMs = now() + 9 * 3600 * 1000;
+        const startMs = endMs - (tradeSyncDays - 1) * 86400 * 1000;
+        const toIso = ms => new Date(ms).toISOString().slice(0, 10);
+        const startIso = toIso(startMs), endIso = toIso(endMs);
+        const startYmd = startIso.replaceAll("-", ""), endYmd = endIso.replaceAll("-", "");
+        const ymdToIso = s => { const d = String(s || "").replace(/\D/g, ""); return d.length >= 8 ? `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}` : ""; };
+        const steps = [];
+        try {
+          const accessToken = await token(id, row.environment, creds, steps);
+          const rows = [];
+          let accountLabel = `API ${ENVIRONMENTS[row.environment]}`;
+
+          if (id === "kis") {
+            accountLabel = `API ${ENVIRONMENTS[row.environment]} (${maskAccount(creds.cano, creds.productCode)})`;
+            let fk = "", nk = "", trCont = "";
+            for (let page = 0; page < 5; page++) {
+              const { response, body, text } = await call(kisExecutionsRequest(row.environment, creds, accessToken, startYmd, endYmd, fk, nk, trCont), "체결내역조회");
+              if (response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+              if (!response.ok || body?.rt_cd !== "0") throw new BrokerError(`체결내역조회 실패 · ${describe(response.status, body, text)}`);
+              for (const r of (Array.isArray(body.output1) ? body.output1 : [])) {
+                const qty = Number(r.tot_ccld_qty);
+                const price = Number(r.avg_prvs) || (qty > 0 && Number(r.tot_ccld_amt) > 0 ? Number(r.tot_ccld_amt) / qty : 0);
+                const side = r.sll_buy_dvsn_cd === "01" ? "sell" : r.sll_buy_dvsn_cd === "02" ? "buy" : null;
+                const dt = ymdToIso(r.ord_dt);
+                if (qty > 0 && price > 0 && side && dt) {
+                  const symbol = String(r.pdno || "").trim();
+                  rows.push({
+                    externalId: `kis:${dt}:${r.odno || ""}:${side}:${symbol}:${qty}:${price}`,
+                    date: dt,
+                    side,
+                    symbol,
+                    name: String(r.prdt_name || symbol).trim(),
+                    quantity: qty,
+                    price,
+                    fee: 0,
+                    currency: "KRW",
+                    fxRate: 1
+                  });
+                }
+              }
+              const nextCont = response.headers.get("tr_cont");
+              fk = String(body.ctx_area_fk100 || "").trim();
+              nk = String(body.ctx_area_nk100 || "").trim();
+              if (!["M", "F"].includes(nextCont) || (!fk && !nk)) break;
+              trCont = "N";
+            }
+          } else if (id === "kiwoom") {
+            const { response, body, text } = await call(kiwoomExecutionsRequest(row.environment, accessToken, startYmd, endYmd), "위탁종합거래내역조회");
+            if (response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+            if (!response.ok || (body?.return_code !== undefined && body.return_code !== 0)) {
+              throw new BrokerError(`위탁종합거래내역조회 실패 · ${describe(response.status, body, text)}`);
+            }
+            const list = Array.isArray(body?.trst_ovrl_trde_prps_array) ? body.trst_ovrl_trde_prps_array : [];
+            for (const r of list) {
+              const tpNm = String(r.trde_tp_nm || r.io_tp_nm || "");
+              const side = tpNm.includes("매도") ? "sell" : tpNm.includes("매수") ? "buy" : null;
+              const qty = Math.abs(Number(r.trde_qty_jwa_cnt ?? r.qty));
+              const price = Math.abs(Number(r.trde_unit ?? r.pric));
+              const dt = ymdToIso(r.trde_dt);
+              if (qty > 0 && price > 0 && side && dt) {
+                const symbol = String(r.stk_cd || "").trim().replace(/^A/, "");
+                rows.push({
+                  externalId: `kiwoom:${dt}:${r.trde_no || ""}:${side}:${symbol}:${qty}:${price}`,
+                  date: dt,
+                  side,
+                  symbol,
+                  name: String(r.stk_nm || symbol).trim(),
+                  quantity: qty,
+                  price,
+                  fee: Math.abs(Number(r.cmsn ?? 0)) + Math.abs(Number(r.trde_tax ?? 0)),
+                  currency: "KRW",
+                  fxRate: 1
+                });
+              }
+            }
+          } else if (id === "nh") {
+            const acctRes = await call(nhAccountListRequest(row.environment, accessToken), "계좌목록조회");
+            if (acctRes.response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+            if (!acctRes.response.ok || !Array.isArray(acctRes.body?.Output_0)) {
+              throw new BrokerError(`계좌목록조회 실패 · ${describe(acctRes.response.status, acctRes.body, acctRes.text)}`);
+            }
+            const wantTypes = row.environment === "mock" ? ["03"] : ["01", "02"];
+            const chosen = acctRes.body.Output_0.find(a => wantTypes.includes(String(a.acct_type))) || acctRes.body.Output_0[0];
+            if (!chosen?.acct_no) throw new BrokerError("조회 가능한 NH 계좌를 찾지 못했습니다.");
+            const trRes = await call(nhExecutionsRequest(row.environment, accessToken, chosen.acct_no, startYmd, endYmd), "종합거래내역조회");
+            if (trRes.response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+            if (!trRes.response.ok) throw new BrokerError(`종합거래내역조회 실패 · ${describe(trRes.response.status, trRes.body, trRes.text)}`);
+            const maskedNh = chosen.acct_no.length >= 4 ? `****${chosen.acct_no.slice(-4)}` : "API";
+            accountLabel = `API ${ENVIRONMENTS[row.environment]} (${maskedNh})`;
+            const list = Array.isArray(trRes.body?.Output_1) ? trRes.body.Output_1 : Array.isArray(trRes.body?.Output_0) ? trRes.body.Output_0 : [];
+            for (const r of list) {
+              const tpNm = String(r.trd_nm || r.trd_tp_nm || "");
+              const side = tpNm.includes("매도") ? "sell" : tpNm.includes("매수") ? "buy" : null;
+              const qty = Math.abs(Number(r.trd_qty ?? r.qty));
+              const price = Math.abs(Number(r.trd_prc ?? r.trd_uprc));
+              const dt = ymdToIso(r.trd_dt);
+              if (qty > 0 && price > 0 && side && dt) {
+                const symbol = String(r.isu_no || r.stk_cd || "").trim().replace(/^A/, "");
+                rows.push({
+                  externalId: `nh:${dt}:${r.trd_no || ""}:${side}:${symbol}:${qty}:${price}`,
+                  date: dt,
+                  side,
+                  symbol,
+                  name: String(r.isu_nm || r.stk_nm || symbol).trim(),
+                  quantity: qty,
+                  price,
+                  fee: Math.abs(Number(r.cmsn ?? 0)) + Math.abs(Number(r.tax ?? 0)),
+                  currency: "KRW",
+                  fxRate: 1
+                });
+              }
+            }
+          } else if (id === "toss") {
+            const acctRes = await call(tossAccountsRequest(accessToken), "계좌 목록 조회");
+            if (acctRes.response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+            if (!acctRes.response.ok || !Array.isArray(acctRes.body?.result)) {
+              throw new BrokerError(`계좌 목록 조회 실패 · ${describe(acctRes.response.status, acctRes.body, acctRes.text)}`);
+            }
+            const chosen = acctRes.body.result.find(a => a.accountType === "BROKERAGE") || acctRes.body.result[0];
+            if (!chosen?.accountSeq) throw new BrokerError("조회 가능한 토스증권 계좌를 찾지 못했습니다.");
+            const txRes = await call(tossTransactionsRequest(accessToken, chosen.accountSeq, startIso, endIso), "거래내역 조회");
+            if (txRes.response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+            if (!txRes.response.ok || !txRes.body?.result) {
+              throw new BrokerError(`거래내역 조회 실패 · ${describe(txRes.response.status, txRes.body, txRes.text)}`);
+            }
+            const maskedToss = chosen.accountNo ? `****${String(chosen.accountNo).slice(-4)}` : "API";
+            accountLabel = `API 실전 (${maskedToss})`;
+            const list = Array.isArray(txRes.body.result.transactions) ? txRes.body.result.transactions : [];
+            for (const r of list) {
+              if (r.isCancellation) continue;
+              const side = r.transactionType === "SELL" ? "sell" : r.transactionType === "BUY" ? "buy" : null;
+              const qty = Number(r.quantity);
+              const price = Number(r.filledPrice);
+              const dt = String(r.transactionTime || r.settlementDate || "").slice(0, 10);
+              const symbol = String(r.symbol || r.isinCode || "").trim();
+              if (qty > 0 && price > 0 && side && /^\d{4}-\d{2}-\d{2}$/.test(dt) && symbol) {
+                const currency = r.currency === "USD" || r.marketCountry === "US" ? "USD" : "KRW";
+                const fee = (Number(r.commission) || 0) + (Number(r.tax) || 0);
+                const fxRate = currency === "USD" ? (Number(r.exchangeRate) || 1430) : 1;
+                rows.push({
+                  externalId: `toss:${r.transactionTime || dt}:${side}:${symbol}:${qty}:${price}`,
+                  date: dt,
+                  side,
+                  symbol,
+                  name: String(r.name || symbol).trim(),
+                  quantity: qty,
+                  price,
+                  fee,
+                  currency,
+                  fxRate
+                });
+              }
+            }
+          }
+
+          return upsertBrokerExecutions(db, {
+            broker: id,
+            brokerName: broker.name === "NH투자증권 나무" ? "NH 나무" : broker.name,
+            accountName: accountLabel,
+            rows,
+            syncedAt: stamp()
+          });
+        } catch (e) {
+          throw new Error(scrub(e.message, creds));
+        }
+      });
+    },
+    async syncTradesAll() {
+      const rows = db.query("SELECT broker FROM broker_connections WHERE status='connected'").all();
+      if (!rows.length) throw new Error("연결된 증권사가 없습니다. 설정에서 먼저 증권사를 연결하세요.");
+      const results = [];
+      let totalInserted = 0, totalBuy = 0, totalSell = 0;
+      for (const r of rows) {
+        const name = byId[r.broker]?.name || r.broker;
+        try {
+          const res = await serviceApi.syncTrades(r.broker);
+          totalInserted += res.inserted;
+          totalBuy += res.buyCount;
+          totalSell += res.sellCount;
+          results.push({ broker: r.broker, name, ok: true, ...res });
+        } catch (e) {
+          results.push({ broker: r.broker, name, ok: false, error: e.message });
+        }
+      }
+      const okCount = results.filter(r => r.ok).length;
+      if (!okCount) throw new Error(results.map(r => `${r.name}: ${r.error}`).join(" / "));
+      return { ok: true, syncedAt: stamp(), okCount, totalBrokers: rows.length, totalInserted, totalBuy, totalSell, results };
     }
   };
   return serviceApi;

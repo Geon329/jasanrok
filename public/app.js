@@ -93,7 +93,7 @@ if (mobileTabbar) {
 /* State */
 let settings = null, settingsError = "", settingsSeq = 0;
 const checkResults = {};
-let data, loading = false, syncingAll = false, autoSyncTimer = null, initialAutoSynced = false, route = "dashboard", lastRenderedRoute = "", range = "6M", trendMobileMetric = "value", allocationMode = "broker", holdingsSort = "default", dividendMode = "net", dividendYear = "2026", mobileFiltersOpen = false, preview = null, csvText = "";
+let data, loading = false, syncingAll = false, syncingTrades = false, autoSyncTimer = null, initialAutoSynced = false, route = "dashboard", lastRenderedRoute = "", range = "6M", trendMobileMetric = "value", allocationMode = "broker", holdingsSort = "default", dividendMode = "net", dividendYear = "2026", mobileFiltersOpen = false, preview = null, csvText = "";
 const filters = { broker: "", account: "", instrument: "", side: "", from: "", to: "" };
 const content = $("#content"), editor = $("#editor");
 const shortTime = value => {
@@ -127,6 +127,36 @@ async function runSyncAll({ silent = false } = {}) {
   } finally {
     syncingAll = false;
     syncAllButtonsState();
+  }
+}
+function syncTradesButtonsState() {
+  for (const btn of $$("[data-sync-trades]")) {
+    btn.disabled = syncingTrades || !(data?.connectedBrokers > 0);
+    btn.classList.toggle("is-spinning", syncingTrades);
+    const span = btn.querySelector("span");
+    if (span) span.textContent = syncingTrades ? "기록 중..." : (btn.dataset.syncTradesLabel || "체결내역 가져오기");
+  }
+}
+async function runSyncTrades() {
+  if (syncingTrades || window.__DEMO_API__ || !(data?.connectedBrokers > 0)) return;
+  syncingTrades = true;
+  syncTradesButtonsState();
+  try {
+    const res = await api("settings/sync-trades", { method: "POST", body: "{}", timeout: 30000 });
+    await load();
+    const okList = res.results.filter(r => r.ok);
+    const failNames = res.results.filter(r => !r.ok).map(r => `${r.name} 실패`).join(", ");
+    if (res.totalInserted > 0) {
+      announce(`매수 ${res.totalBuy}건 · 매도 ${res.totalSell}건 자동 기록 완료${failNames ? ` (${failNames})` : ""}`);
+    } else {
+      const fetched = okList.reduce((s, r) => s + (r.fetched || 0), 0);
+      announce(fetched > 0 ? `조회된 ${fetched}건이 이미 모두 기록되어 있습니다.` : `최근 ${data.tradeSyncDays || 30}일간 매수·매도 체결내역이 없습니다.`);
+    }
+  } catch (err) {
+    announce(`체결내역 가져오기 실패: ${err.message}`);
+  } finally {
+    syncingTrades = false;
+    syncTradesButtonsState();
   }
 }
 function scheduleAutoSync() {
@@ -580,8 +610,54 @@ function tradeRows() {
       }).join("") : '<div class="empty">조건에 맞는 항목이 없습니다.</div>'}
     </div>`;
 }
+function apiExecutionsSection() {
+  const execs = data.apiExecutions || [];
+  if (!execs.length && data.dataMode !== "live") return "";
+  const buys = execs.filter(x => x.side === "buy").length;
+  const sells = execs.filter(x => x.side === "sell").length;
+  const canSync = !window.__DEMO_API__ && (data.connectedBrokers > 0);
+  return `<section class="panel table-panel api-exec-panel" aria-label="매수 / 매도 자동 기록">
+    <div class="section-head">
+      <div><h2>매수 / 매도 자동 기록</h2><span class="count-chip">총 ${execs.length}건 · 매수 ${buys} · 매도 ${sells}</span></div>
+      ${canSync ? `<button type="button" class="button quiet sync-now-btn${syncingTrades ? " is-spinning" : ""}" data-sync-trades data-sync-trades-label="체결내역 동기화"${syncingTrades ? " disabled" : ""}>${icon("refresh")}<span>${syncingTrades ? "기록 중..." : "체결내역 동기화"}</span></button>` : ""}
+    </div>
+    ${execs.length ? `${table(["거래일", "종목 / 계좌", "구분", "수량", "체결단가", "수수료", "체결금액"], execs.map(x => `<tr>
+      <td>${dateText(x.date)}</td>
+      <td class="holding-name"><strong>${html(x.name)}</strong><span class="secondary">${html(x.brokerName)} · ${html(x.accountName)}</span></td>
+      <td class="num"><span class="side-pill ${x.side}">${x.side === "buy" ? "매수" : "매도"}</span></td>
+      <td class="num">${num(x.quantity, x.quantity % 1 ? 2 : 0)}</td>
+      <td class="num">${money(x.price, x.currency)}<span class="secondary">${x.currency}${x.currency !== "KRW" ? ` · 환율 ${num(x.fxRate, 2)}` : ""}</span></td>
+      <td class="num">${money(x.fee, x.currency)}</td>
+      <td class="num"><strong>${num(x.quantity * x.price * x.fxRate)}</strong></td>
+    </tr>`).join(""), "증권사 API 매수/매도 자동 기록", "trades-desktop")}
+    <div class="trades-mobile">
+      ${execs.map(x => {
+        const amountKrw = x.quantity * x.price * x.fxRate;
+        const qtyText = `${num(x.quantity, x.quantity % 1 ? 2 : 0)}주`;
+        const priceText = x.currency === "KRW" ? `${num(x.price)}원` : `$${num(x.price, 2)}`;
+        return `<details class="m-row">
+          <summary class="m-row-main">
+            <div class="m-row-left">
+              <strong class="m-name"><span>${html(x.name)}</span></strong>
+              <span class="m-sub">${x.date.slice(2).replaceAll("-", ".")} · ${qtyText} · ${priceText}</span>
+            </div>
+            <div class="m-row-right">
+              <strong class="m-val ${x.side === "buy" ? "profit" : "loss"}">${x.side === "buy" ? "매수" : "매도"} ${won(amountKrw)}</strong>
+              <span class="m-sub">${html(x.brokerName)}</span>
+            </div>
+          </summary>
+          <div class="m-row-detail">
+            <div><span>계좌</span><strong>${html(x.accountName)}</strong></div>
+            <div><span>수수료</span><strong>${money(x.fee, x.currency)} ${x.currency}</strong></div>
+          </div>
+        </details>`;
+      }).join("")}
+    </div>` : `<div class="empty">최근 ${data.tradeSyncDays || 30}일간 자동 기록된 매수·매도 체결내역이 없습니다. 증권사에서 매수·매도하면 다음 동기화 시 자동으로 기록됩니다.</div>`}
+  </section>`;
+}
 function tradePage() {
   return pageHead("거래내역", "거래를 수정하면 보유 수량과 모든 집계가 즉시 다시 계산됩니다.", addButton("trades")) +
+    apiExecutionsSection() +
     filterMarkup() +
     `<section class="panel table-panel" id="trade-results">${tradeRows()}</section>`;
 }
@@ -1090,15 +1166,23 @@ const timeText = value => {
 const brokerOf = id => settings.brokers.find(b => b.id === id);
 function settingsPage() {
   const autoMin = Number(data?.autoSyncMinutes ?? 5);
+  const autoTrade = data?.autoTradeSync !== false;
+  const tradeDays = Number(data?.tradeSyncDays ?? 30);
+  const execs = data?.apiExecutions || [];
+  const buys = execs.filter(x => x.side === "buy").length;
+  const sells = execs.filter(x => x.side === "sell").length;
   const lastTxt = data?.syncedAt ? `최근 동기화 ${timeText(data.syncedAt)}` : "아직 동기화 기록 없음";
+  const tradeLastTxt = data?.tradeSyncedAt ? `최근 확인 ${timeText(data.tradeSyncedAt)}` : "아직 조회 기록 없음";
   const canSync = !window.__DEMO_API__ && (data?.connectedBrokers > 0);
   const autoOpts = [[0, "끄기 (수동)"], [1, "1분마다"], [5, "5분마다 (권장)"], [15, "15분마다"], [30, "30분마다"]];
-  return pageHead("설정", "증권사 Open API 연결 및 보유잔고 자동 동기화를 관리합니다.") +
+  const dayOpts = [[7, "최근 7일"], [30, "최근 30일"], [90, "최근 90일"]];
+  return pageHead("설정", "증권사 Open API 연결, 자동 잔고 동기화, 매수 / 매도 자동 기록을 관리합니다.") +
     `<div class="notice">조회 전용 연결이며 주문 기능은 없습니다. 키와 계좌번호는 Windows 자격 증명 관리자에만 저장합니다. 연결 후 <strong>잔고 데이터 가져오기</strong>를 한 번 실행하면 이후 대시보드에서 자동·원클릭 갱신됩니다.</div>
-    <section class="panel autosync-bar" aria-label="자동 동기화 설정">
+    <h2 class="settings-subheading">자동 잔고 동기화</h2>
+    <section class="panel autosync-bar" aria-label="자동 잔고 동기화">
       <div class="autosync-info">
-        <h2>자동 잔고 동기화</h2>
-        <p class="small muted">앱이 열려 있을 때 연결된 증권사의 최신 보유잔고·현재가를 주기적으로 자동 갱신합니다. · ${html(lastTxt)}</p>
+        <h3>보유잔고 · 현재가 주기적 갱신</h3>
+        <p class="small muted">앱이 열려 있을 때 연결된 증권사의 최신 보유잔고·현재가를 자동으로 갱신합니다. · ${html(lastTxt)}</p>
       </div>
       <div class="autosync-controls">
         <label class="visually-hidden" for="auto-sync-select">자동 동기화 주기</label>
@@ -1106,6 +1190,24 @@ function settingsPage() {
         <button type="button" class="button primary sync-now-btn${syncingAll ? " is-spinning" : ""}" data-sync-all data-sync-all-label="전체 지금 동기화"${!canSync || syncingAll ? " disabled" : ""}>${icon("refresh")}<span>${syncingAll ? "동기화 중..." : "전체 지금 동기화"}</span></button>
       </div>
     </section>
+    <h2 class="settings-subheading">매수 / 매도 자동 기록</h2>
+    <section class="panel autosync-bar" aria-label="매수 / 매도 자동 기록">
+      <div class="autosync-info">
+        <h3>체결내역 자동 수집 <span class="count-chip">누적 ${execs.length}건 · 매수 ${buys} · 매도 ${sells}</span></h3>
+        <p class="small muted">증권사에서 매수·매도한 체결내역을 중복 없이 거래내역 화면에 자동으로 기록합니다. · ${html(tradeLastTxt)}</p>
+      </div>
+      <div class="autosync-controls">
+        <label class="visually-hidden" for="trade-sync-enabled">매수 / 매도 자동 기록 사용</label>
+        <select id="trade-sync-enabled"${window.__DEMO_API__ ? " disabled" : ""}>
+          <option value="1"${autoTrade ? " selected" : ""}>자동 기록 켜기</option>
+          <option value="0"${!autoTrade ? " selected" : ""}>끄기 (수동)</option>
+        </select>
+        <label class="visually-hidden" for="trade-sync-days">조회 기간</label>
+        <select id="trade-sync-days"${window.__DEMO_API__ ? " disabled" : ""}>${dayOpts.map(([v, l]) => `<option value="${v}"${v === tradeDays ? " selected" : ""}>${l}</option>`).join("")}</select>
+        <button type="button" class="button sync-now-btn${syncingTrades ? " is-spinning" : ""}" data-sync-trades data-sync-trades-label="체결내역 가져오기"${!canSync || syncingTrades ? " disabled" : ""}>${icon("refresh")}<span>${syncingTrades ? "기록 중..." : "체결내역 가져오기"}</span></button>
+      </div>
+    </section>
+    <h2 class="settings-subheading">증권사 API 연결</h2>
     <div id="broker-cards" class="broker-grid">${brokerCards()}</div>`;
 }
 function brokerCards() {
@@ -1334,12 +1436,27 @@ function wirePage() {
       announce(`자동 동기화 설정 실패: ${err.message}`);
     }
   });
+  const saveTradeSync = async () => {
+    const enabled = $("#trade-sync-enabled")?.value === "1";
+    const days = Number($("#trade-sync-days")?.value || 30);
+    try {
+      await api("settings/trade-sync", { method: "POST", body: JSON.stringify({ enabled, days }) });
+      data.autoTradeSync = enabled;
+      data.tradeSyncDays = days;
+      announce(enabled ? `매수 / 매도 자동 기록을 켰습니다 (최근 ${days}일).` : "매수 / 매도 자동 기록을 껐습니다.");
+    } catch (err) {
+      announce(`자동 기록 설정 실패: ${err.message}`);
+    }
+  };
+  $("#trade-sync-enabled")?.addEventListener("change", saveTradeSync);
+  $("#trade-sync-days")?.addEventListener("change", saveTradeSync);
 }
 
 content.addEventListener("click", e => {
   const target = e.target.closest("button");
   if (!target) return;
   if ("syncAll" in target.dataset) { runSyncAll({ silent: false }); return; }
+  if ("syncTrades" in target.dataset) { runSyncTrades(); return; }
   if (target.dataset.connect || target.dataset.guide) openConnect(target.dataset.connect || target.dataset.guide, target.dataset.connect ? "form" : "guide");
   if (target.dataset.check) checkBroker(target.dataset.check, target);
   if (target.dataset.sync) {

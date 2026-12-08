@@ -17,7 +17,9 @@ export function openDb(path = `${import.meta.dir}/data/assets.sqlite`) {
     CREATE INDEX IF NOT EXISTS trades_date ON trades(date,id);
     CREATE INDEX IF NOT EXISTS dividends_date ON dividends(date,id);
     CREATE TABLE IF NOT EXISTS broker_connections(broker TEXT PRIMARY KEY CHECK(broker IN ('kis','kiwoom','nh','toss')), environment TEXT NOT NULL CHECK(environment IN ('real','mock')), accountMasked TEXT, status TEXT NOT NULL CHECK(status IN ('connected','error')), checkedAt TEXT NOT NULL, message TEXT);
-    CREATE TABLE IF NOT EXISTS app_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);`);
+    CREATE TABLE IF NOT EXISTS app_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS api_executions(id INTEGER PRIMARY KEY AUTOINCREMENT, broker TEXT NOT NULL, brokerName TEXT NOT NULL, accountName TEXT NOT NULL, externalId TEXT NOT NULL, date TEXT NOT NULL, side TEXT NOT NULL CHECK(side IN ('buy','sell')), symbol TEXT NOT NULL, name TEXT NOT NULL, quantity REAL NOT NULL CHECK(quantity>0), price REAL NOT NULL CHECK(price>0), fee REAL NOT NULL DEFAULT 0, currency TEXT NOT NULL DEFAULT 'KRW', fxRate REAL NOT NULL DEFAULT 1, syncedAt TEXT NOT NULL, UNIQUE(broker, externalId));
+    CREATE INDEX IF NOT EXISTS api_executions_date ON api_executions(date DESC, id DESC);`);
   const bcSchema = db.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='broker_connections'").get()?.sql || "";
   if (bcSchema && !bcSchema.includes("'toss'")) {
     db.transaction(() => {
@@ -35,11 +37,15 @@ function getMeta(db) {
   const rows = db.query("SELECT key, value FROM app_meta").all();
   const map = Object.fromEntries(rows.map(r => [r.key, r.value]));
   const parsedMin = Number(map.autoSyncMinutes);
+  const parsedDays = Number(map.tradeSyncDays);
   return {
     dataMode: map.dataMode || "fake",
     asOf: map.asOf || AS_OF,
     syncedAt: map.syncedAt || null,
-    autoSyncMinutes: Number.isFinite(parsedMin) && [0, 1, 5, 15, 30].includes(parsedMin) ? parsedMin : 5
+    autoSyncMinutes: Number.isFinite(parsedMin) && [0, 1, 5, 15, 30].includes(parsedMin) ? parsedMin : 5,
+    autoTradeSync: map.autoTradeSync === undefined ? true : map.autoTradeSync === "1",
+    tradeSyncDays: Number.isFinite(parsedDays) && [7, 30, 90].includes(parsedDays) ? parsedDays : 30,
+    tradeSyncedAt: map.tradeSyncedAt || null
   };
 }
 
@@ -48,6 +54,19 @@ export function setAutoSyncMinutes(db, minutes) {
   if (![0, 1, 5, 15, 30].includes(n)) throw new Error("자동 동기화 주기는 0, 1, 5, 15, 30분 중 선택하세요.");
   setMeta(db, { autoSyncMinutes: String(n) });
   return { autoSyncMinutes: n };
+}
+
+export function setTradeSyncConfig(db, { enabled, days }) {
+  const updates = {};
+  if (enabled !== undefined) updates.autoTradeSync = enabled ? "1" : "0";
+  if (days !== undefined) {
+    const d = Number(days);
+    if (![7, 30, 90].includes(d)) throw new Error("체결내역 조회 기간은 7, 30, 90일 중 선택하세요.");
+    updates.tradeSyncDays = String(d);
+  }
+  if (Object.keys(updates).length) setMeta(db, updates);
+  const meta = getMeta(db);
+  return { autoTradeSync: meta.autoTradeSync, tradeSyncDays: meta.tradeSyncDays };
 }
 
 function setMeta(db, entries) {
@@ -63,8 +82,8 @@ function guessAssetClass(name, currency) {
 
 export function seed(db) {
   db.transaction(() => {
-    for (const table of ["trades", "dividends", "daily_prices", "fx_rates", "instruments", "accounts"]) db.run(`DELETE FROM ${table}`);
-    db.run("DELETE FROM sqlite_sequence WHERE name IN ('trades','dividends')");
+    for (const table of ["trades", "dividends", "daily_prices", "fx_rates", "instruments", "accounts", "api_executions"]) db.run(`DELETE FROM ${table}`);
+    db.run("DELETE FROM sqlite_sequence WHERE name IN ('trades','dividends','api_executions')");
     db.run("DELETE FROM app_meta");
     setMeta(db, { dataMode: "fake", asOf: AS_OF, syncedAt: "" });
     const accounts = [[1,"키움증권","종합 위탁"],[2,"한국투자증권","중개형 ISA"],[3,"NH 나무","연금저축"],[4,"한국투자증권","해외주식"]];
@@ -168,7 +187,8 @@ export function state(db) {
   });
   const latestFxRows = fxRates.filter(f=>f.date===asOf);
   const connectedBrokers = db.query("SELECT count(*) n FROM broker_connections WHERE status='connected'").get()?.n || 0;
-  return {asOf,dataMode:meta.dataMode,syncedAt:meta.syncedAt,autoSyncMinutes:meta.autoSyncMinutes,connectedBrokers,accounts,instruments,trades,dividends,holdings,summary,trend,bonds,fxRates:latestFxRows.length?latestFxRows:[{currency:"USD",date:asOf,rate:1430}]};
+  const apiExecutions = db.query("SELECT * FROM api_executions ORDER BY date DESC, id DESC LIMIT 500").all();
+  return {asOf,dataMode:meta.dataMode,syncedAt:meta.syncedAt,autoSyncMinutes:meta.autoSyncMinutes,autoTradeSync:meta.autoTradeSync,tradeSyncDays:meta.tradeSyncDays,tradeSyncedAt:meta.tradeSyncedAt,connectedBrokers,accounts,instruments,trades,dividends,holdings,summary,trend,bonds,apiExecutions,fxRates:latestFxRows.length?latestFxRows:[{currency:"USD",date:asOf,rate:1430}]};
 }
 
 const FIELD_LABELS = { accountId: "계좌", instrumentId: "종목", quantity: "수량", price: "단가", fee: "수수료", fxRate: "환율", gross: "세전 금액", tax: "세금" };
@@ -315,6 +335,43 @@ export function syncBrokerHoldings(db, { brokerName, accountName, items, asOf, s
     setMeta(db, { dataMode: "live", asOf: effectiveAsOf, syncedAt: syncedAt || new Date().toISOString() });
     positions(all(db, "trades"));
     return { brokerName, accountName, syncedCount, totalValueKrw, asOf: effectiveAsOf, syncedAt };
+  })();
+}
+
+export function getTradeSyncConfig(db) {
+  const meta = getMeta(db);
+  return { autoTradeSync: meta.autoTradeSync, tradeSyncDays: meta.tradeSyncDays, tradeSyncedAt: meta.tradeSyncedAt };
+}
+
+export function upsertBrokerExecutions(db, { broker, brokerName, accountName, rows, syncedAt }) {
+  return db.transaction(() => {
+    const stmt = db.query(`INSERT INTO api_executions(broker, brokerName, accountName, externalId, date, side, symbol, name, quantity, price, fee, currency, fxRate, syncedAt)
+      VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(broker, externalId) DO NOTHING`);
+    let inserted = 0, buyCount = 0, sellCount = 0;
+    const stamp = syncedAt || new Date().toISOString();
+    for (const r of rows) {
+      const symbol = String(r.symbol || "").trim();
+      const name = String(r.name || symbol).trim();
+      const side = r.side === "sell" ? "sell" : r.side === "buy" ? "buy" : null;
+      const date = String(r.date || "").trim();
+      const quantity = Number(r.quantity);
+      const price = Number(r.price);
+      const fee = Number(r.fee) >= 0 ? Number(r.fee) : 0;
+      const currency = r.currency === "USD" ? "USD" : "KRW";
+      const fxRate = currency === "KRW" ? 1 : (Number(r.fxRate) > 0 ? Number(r.fxRate) : 1430);
+      const externalId = String(r.externalId || `${date}:${side}:${symbol}:${quantity}:${price}`).trim();
+      if (!side || !symbol || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(quantity) || quantity <= 0 || !Number.isFinite(price) || price <= 0) continue;
+      const info = stmt.run(broker, brokerName, accountName, externalId, date, side, symbol, name, quantity, price, fee, currency, fxRate, stamp);
+      if (info.changes > 0) {
+        inserted += 1;
+        if (side === "buy") buyCount += 1;
+        else sellCount += 1;
+      }
+    }
+    setMeta(db, { tradeSyncedAt: stamp });
+    const totalCount = db.query("SELECT count(*) n FROM api_executions WHERE broker=?").get(broker)?.n || 0;
+    return { broker, brokerName, inserted, buyCount, sellCount, totalCount, fetched: rows.length, syncedAt: stamp };
   })();
 }
 
