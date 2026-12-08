@@ -41,37 +41,23 @@ if command -v lsof >/dev/null 2>&1; then
   fi
 fi
 
-FILES=(
-  "package.json"
-  "server.js"
-  "db.js"
-  "brokers.js"
-  "calculations.js"
-  "public/index.html"
-  "public/style.css"
-  "public/app.js"
-  "samples/kiwoom.csv"
-  "samples/korea-investment.csv"
-  "samples/nh.csv"
-  "읽어주세요.txt"
-  "자산록 실행.bat"
-  "자산록 실행 (Mac).command"
-  "자동실행 켜기.bat"
-  "자동실행 끄기.bat"
-  "업데이트.bat"
-  "업데이트 (Mac).command"
-)
-
 COUNT=0
-for rel in "${FILES[@]}"; do
-  if [ -f "$SRC/$rel" ]; then
-    mkdir -p "$(dirname "$rel")"
-    cp -f "$SRC/$rel" "$rel"
-    COUNT=$((COUNT + 1))
+shopt -s nullglob
+for f in "$SRC"/package.json "$SRC"/*.js "$SRC"/*.bat "$SRC"/*.command "$SRC"/*.txt; do
+  cp -f "$f" "./$(basename "$f")"
+  COUNT=$((COUNT + 1))
+done
+for sub in public samples; do
+  if [ -d "$SRC/$sub" ]; then
+    mkdir -p "./$sub"
+    for f in "$SRC/$sub"/*; do
+      [ -f "$f" ] && cp -f "$f" "./$sub/$(basename "$f")" && COUNT=$((COUNT + 1))
+    done
   fi
 done
+shopt -u nullglob
 
-chmod +x "자산록 실행 (Mac).command" "업데이트 (Mac).command" 2>/dev/null || true
+chmod +x ./*.command 2>/dev/null || true
 
 echo "[2/3] 코드 업데이트 완료 (${COUNT}개 파일 갱신)"
 echo "      기존 data/assets.sqlite 및 API 키는 변경되지 않았습니다."
