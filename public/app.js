@@ -66,11 +66,11 @@ const routes = {
   settings: "설정"
 };
 const primaryNav = [
-  { key: "dashboard", label: "대시보드" },
-  { key: "trend", label: "트렌드" },
-  { key: "dividends", label: "배당" },
-  { key: "bonds", label: "채권" },
-  { key: "trades", label: "거래내역" }
+  { key: "dashboard", label: "대시보드", mobileLabel: "홈" },
+  { key: "trend", label: "트렌드", mobileLabel: "트렌드" },
+  { key: "dividends", label: "배당", mobileLabel: "배당" },
+  { key: "bonds", label: "채권", mobileLabel: "채권" },
+  { key: "trades", label: "거래내역", mobileLabel: "거래" }
 ];
 const utilNav = [
   { key: "import", label: "가져오기", title: "CSV 거래 가져오기" },
@@ -82,6 +82,12 @@ $("#nav").innerHTML = primaryNav.map(({ key, label }) =>
 $("#util-nav").innerHTML = utilNav.map(({ key, label, title }) =>
   `<a href="#${key}" class="util-link" data-route="${key}" title="${title}" aria-label="${title}">${icon(key)}<span>${label}</span></a>`
 ).join("");
+const mobileTabbar = $("#mobile-tabbar");
+if (mobileTabbar) {
+  mobileTabbar.innerHTML = primaryNav.map(({ key, mobileLabel }) =>
+    `<a href="#${key}" data-route="${key}"><span class="tab-icon">${icon(key)}</span><span>${mobileLabel}</span></a>`
+  ).join("");
+}
 
 /* State */
 let settings = null, settingsError = "", settingsSeq = 0;
@@ -136,6 +142,8 @@ function table(headers, rows, label, cls = "", numFrom = 2) {
 function render() {
   route = location.hash.slice(1) in routes ? location.hash.slice(1) : "dashboard";
   document.title = `${routes[route]} · 자산록`;
+  const mobileTitle = $("#mobile-title");
+  if (mobileTitle) mobileTitle.textContent = routes[route];
   for (const a of $$("[data-route]")) a.setAttribute("aria-current", a.dataset.route === route ? "page" : "false");
 
   const s = data.summary;
@@ -368,12 +376,17 @@ function wireDonutInteraction() {
     });
     center.innerHTML = `<small>${html(item.name)}</small><strong>${num(pct, 1)}%</strong><span class="donut-sub">${num(item.value / 10000)}만원</span>`;
   };
+  let lockedIdx = null;
   widget.querySelectorAll("[data-slice]").forEach(el => {
     const idx = Number(el.dataset.slice);
-    el.addEventListener("mouseenter", () => setHighlight(idx));
-    el.addEventListener("focus", () => setHighlight(idx));
-    el.addEventListener("mouseleave", () => setHighlight(null));
-    el.addEventListener("blur", () => setHighlight(null));
+    el.addEventListener("mouseenter", () => { if (lockedIdx === null) setHighlight(idx); });
+    el.addEventListener("focus", () => { if (lockedIdx === null) setHighlight(idx); });
+    el.addEventListener("mouseleave", () => { if (lockedIdx === null) setHighlight(null); });
+    el.addEventListener("blur", () => { if (lockedIdx === null) setHighlight(null); });
+    el.addEventListener("click", () => {
+      lockedIdx = lockedIdx === idx ? null : idx;
+      setHighlight(lockedIdx);
+    });
   });
 }
 
@@ -448,7 +461,32 @@ function tradeRows() {
       <td class="num"><strong>${num(t.quantity * t.price * t.fxRate)}</strong></td>
       <td class="num"><button type="button" class="button quiet" data-edit="trades:${t.id}">수정</button><button type="button" class="button quiet danger" data-delete="trades:${t.id}">삭제</button></td>
     </tr>`;
-  }).join(""), "거래 목록")}`;
+  }).join(""), "거래 목록", "trades-desktop")}
+    <div class="trades-mobile">
+      ${trades.length ? trades.map(t => {
+        const i = instrument(t.instrumentId);
+        const amountKrw = t.quantity * t.price * t.fxRate;
+        return `<article class="tx-card">
+          <div class="tx-top">
+            <div>
+              <strong>${html(i.name)}</strong>
+              <span class="secondary">${dateText(t.date)} · ${html(accountName(t.accountId))}</span>
+            </div>
+            <div class="tx-right">
+              <span class="side-pill ${t.side}">${t.side === "buy" ? "매수" : "매도"}</span>
+              <strong>${won(amountKrw)}</strong>
+            </div>
+          </div>
+          <div class="tx-meta">
+            <span>${num(t.quantity, 2)}${i.assetClass === "채권" ? "좌" : "주"} × ${money(t.price, i.currency)} ${i.currency}${t.fee ? ` · 수수료 ${money(t.fee, i.currency)}` : ""}${i.currency !== "KRW" ? ` · 환율 ${num(t.fxRate, 2)}` : ""}</span>
+            <div class="tx-actions">
+              <button type="button" class="button quiet" data-edit="trades:${t.id}">수정</button>
+              <button type="button" class="button quiet danger" data-delete="trades:${t.id}">삭제</button>
+            </div>
+          </div>
+        </article>`;
+      }).join("") : '<div class="empty">조건에 맞는 항목이 없습니다.</div>'}
+    </div>`;
 }
 function tradePage() {
   return pageHead("거래내역", "거래를 수정하면 보유 수량과 모든 집계가 즉시 다시 계산됩니다.", addButton("trades")) +
@@ -742,7 +780,31 @@ function dividendPage() {
                     <td class="num"><strong>${num(dividendValue(d))}</strong><span class="secondary">환율 ${num(d.fxRate, 2)}</span></td>
                     <td class="num"><button type="button" class="button quiet" data-edit="dividends:${d.id}">수정</button><button type="button" class="button quiet danger" data-delete="dividends:${d.id}">삭제</button></td>
                   </tr>`;
-                }).join(""), `${month} 배당 내역`)}
+                }).join(""), `${month} 배당 내역`, "dividends-desktop")}
+                <div class="dividends-mobile">
+                  ${records.map(d => {
+                    const i = instrument(d.instrumentId);
+                    return `<article class="tx-card">
+                      <div class="tx-top">
+                        <div>
+                          <strong>${html(i.name)}</strong>
+                          <span class="secondary">${dateText(d.date)} · ${html(accountName(d.accountId))}</span>
+                        </div>
+                        <div class="tx-right">
+                          <strong>${won(dividendValue(d))}</strong>
+                          <span class="secondary">${modeLabel} KRW</span>
+                        </div>
+                      </div>
+                      <div class="tx-meta">
+                        <span>세전 ${money(d.gross, i.currency)} · 세금 ${money(d.tax, i.currency)} ${i.currency}${i.currency !== "KRW" ? ` · 환율 ${num(d.fxRate, 2)}` : ""}</span>
+                        <div class="tx-actions">
+                          <button type="button" class="button quiet" data-edit="dividends:${d.id}">수정</button>
+                          <button type="button" class="button quiet danger" data-delete="dividends:${d.id}">삭제</button>
+                        </div>
+                      </div>
+                    </article>`;
+                  }).join("")}
+                </div>
               </details>`;
             }).join("")}
           </details>`;

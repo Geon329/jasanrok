@@ -6,6 +6,7 @@
     "start": "bun server.js",
     "test": "bun test --timeout 30000",
     "reset": "bun db.js --reset",
-    "build:pages": "bun scripts/build-pages.js"
+    "build:pages": "bun scripts/build-pages.js",
+    "build:zip": "bun scripts/build-zip.js"
   }
 }
