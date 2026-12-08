@@ -901,7 +901,11 @@ function dividendChart(months, max, total) {
           <stop offset="100%" stop-color="var(--chart-1)"/>
         </linearGradient>
       </defs>
-      ${[0, 1, 2, 3].map(n => `<line class="gridline" x1="${left}" x2="${w - 8}" y1="${24 + n * 74}" y2="${24 + n * 74}"/><text x="${left - 10}" y="${28 + n * 74}" text-anchor="end">${num((max * (1 - n / 3)) / 10000)}만</text>`).join("")}
+      ${[0, 1, 2, 3].map(n => {
+        const val = max * (1 - n / 3);
+        const label = max >= 30000 ? `${num(val / 10000)}만` : `${num(Math.round(val))}원`;
+        return `<line class="gridline" x1="${left}" x2="${w - 8}" y1="${24 + n * 74}" y2="${24 + n * 74}"/><text x="${left - 10}" y="${28 + n * 74}" text-anchor="end">${label}</text>`;
+      }).join("")}
       ${months.map((m, n) => {
         const barH = Math.max(m.value > 0 ? 4 : 0, (m.value / max) * 222);
         const barX = left + n * step + step * 0.22;
