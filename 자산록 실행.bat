@@ -10,6 +10,15 @@ echo   자산록 로컬 서버를 준비하고 있습니다...
 echo ============================================
 echo.
 
+if not exist "server.js" (
+  echo [오류] server.js 파일을 찾을 수 없습니다.
+  echo ZIP 압축 파일 안에서 바로 실행하셨다면, 먼저 압축을 모두 풀고
+  echo 압축을 푼 폴더 안에서 다시 실행해 주세요.
+  echo.
+  pause
+  exit /b 1
+)
+
 set "BUN_EXE="
 where bun >nul 2>nul
 if %errorlevel%==0 set "BUN_EXE=bun"
@@ -34,7 +43,7 @@ if not defined BUN_EXE (
   exit /b 1
 )
 
-powershell -NoProfile -Command "try { Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:4317' -TimeoutSec 1 | Out-Null; exit 0 } catch { exit 1 }"
+powershell -NoProfile -Command "try { Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:4317/api/state' -TimeoutSec 1 | Out-Null; exit 0 } catch { exit 1 }"
 if %errorlevel%==0 (
   echo 자산록 서버가 이미 실행 중입니다. 브라우저를 엽니다...
   start "" "http://127.0.0.1:4317"
@@ -46,7 +55,7 @@ echo [실행] 서버가 준비되면 브라우저가 자동으로 열립니다.
 echo [안내] 종료하려면 이 창을 닫거나 Ctrl+C를 누르세요.
 echo.
 
-start "" /b powershell -NoProfile -Command "for ($i = 0; $i -lt 40; $i++) { try { Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:4317' -TimeoutSec 1 | Out-Null; Start-Process 'http://127.0.0.1:4317'; break } catch { Start-Sleep -Milliseconds 300 } }"
+start "" /b powershell -NoProfile -Command "for ($i = 0; $i -lt 40; $i++) { try { Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:4317/api/state' -TimeoutSec 1 | Out-Null; Start-Process 'http://127.0.0.1:4317'; break } catch { Start-Sleep -Milliseconds 300 } }"
 
 "%BUN_EXE%" server.js
 if not %errorlevel%==0 (
