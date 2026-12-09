@@ -16,7 +16,7 @@ export function openDb(path = `${import.meta.dir}/data/assets.sqlite`) {
     CREATE TABLE IF NOT EXISTS fx_rates(currency TEXT NOT NULL, date TEXT NOT NULL, rate REAL NOT NULL CHECK(rate>0), PRIMARY KEY(currency,date));
     CREATE INDEX IF NOT EXISTS trades_date ON trades(date,id);
     CREATE INDEX IF NOT EXISTS dividends_date ON dividends(date,id);
-    CREATE TABLE IF NOT EXISTS broker_connections(broker TEXT PRIMARY KEY CHECK(broker IN ('kis','kiwoom','nh','toss')), environment TEXT NOT NULL CHECK(environment IN ('real','mock')), accountMasked TEXT, status TEXT NOT NULL CHECK(status IN ('connected','error')), checkedAt TEXT NOT NULL, message TEXT);
+    CREATE TABLE IF NOT EXISTS broker_connections(broker TEXT PRIMARY KEY CHECK(broker IN ('kis','kiwoom','nh','toss','ls','meritz','kb')), environment TEXT NOT NULL CHECK(environment IN ('real','mock')), accountMasked TEXT, status TEXT NOT NULL CHECK(status IN ('connected','error')), checkedAt TEXT NOT NULL, message TEXT);
     CREATE TABLE IF NOT EXISTS app_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS api_executions(id INTEGER PRIMARY KEY AUTOINCREMENT, broker TEXT NOT NULL, brokerName TEXT NOT NULL, accountName TEXT NOT NULL, externalId TEXT NOT NULL, date TEXT NOT NULL, side TEXT NOT NULL CHECK(side IN ('buy','sell')), symbol TEXT NOT NULL, name TEXT NOT NULL, quantity REAL NOT NULL CHECK(quantity>0), price REAL NOT NULL CHECK(price>0), fee REAL NOT NULL DEFAULT 0, currency TEXT NOT NULL DEFAULT 'KRW', fxRate REAL NOT NULL DEFAULT 1, syncedAt TEXT NOT NULL, UNIQUE(broker, externalId));
     CREATE INDEX IF NOT EXISTS api_executions_date ON api_executions(date DESC, id DESC);
@@ -39,12 +39,12 @@ export function openDb(path = `${import.meta.dir}/data/assets.sqlite`) {
       memo TEXT NOT NULL DEFAULT ''
     );`);
   const bcSchema = db.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='broker_connections'").get()?.sql || "";
-  if (bcSchema && !bcSchema.includes("'toss'")) {
+  if (bcSchema && !bcSchema.includes("'kb'")) {
     db.transaction(() => {
-      db.run(`CREATE TABLE broker_connections_v2(broker TEXT PRIMARY KEY CHECK(broker IN ('kis','kiwoom','nh','toss')), environment TEXT NOT NULL CHECK(environment IN ('real','mock')), accountMasked TEXT, status TEXT NOT NULL CHECK(status IN ('connected','error')), checkedAt TEXT NOT NULL, message TEXT);
-        INSERT INTO broker_connections_v2 SELECT broker, environment, accountMasked, status, checkedAt, message FROM broker_connections;
+      db.run(`CREATE TABLE broker_connections_v3(broker TEXT PRIMARY KEY CHECK(broker IN ('kis','kiwoom','nh','toss','ls','meritz','kb')), environment TEXT NOT NULL CHECK(environment IN ('real','mock')), accountMasked TEXT, status TEXT NOT NULL CHECK(status IN ('connected','error')), checkedAt TEXT NOT NULL, message TEXT);
+        INSERT INTO broker_connections_v3 SELECT broker, environment, accountMasked, status, checkedAt, message FROM broker_connections;
         DROP TABLE broker_connections;
-        ALTER TABLE broker_connections_v2 RENAME TO broker_connections;`);
+        ALTER TABLE broker_connections_v3 RENAME TO broker_connections;`);
     })();
   }
   if (!db.query("SELECT id FROM accounts LIMIT 1").get()) seed(db);

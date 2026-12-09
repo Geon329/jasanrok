@@ -199,6 +199,9 @@ async function demoApi(path, options = {}) {
       environments: seedData.environments
     };
   }
+  if (path === "network/public-ip") {
+    throw new Error("GitHub Pages 정적 데모에서는 로컬 PC 공인 IP를 조회하지 않습니다.");
+  }
   if (path.startsWith("settings/")) {
     throw new Error("GitHub Pages 정적 데모에서는 실제 증권사 API 호출이 비활성화되어 있습니다. 로컬 PC에서 `bun run start`로 실행해 테스트하세요.");
   }

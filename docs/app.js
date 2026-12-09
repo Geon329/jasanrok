@@ -2073,6 +2073,19 @@ function openConnect(id, mode) {
       </section>
       <form id="connect-form" class="connect-form" aria-labelledby="connect-title" autocomplete="off">
         <h3 id="connect-title">연결하기</h3>
+        ${b.needsPublicIp ? `<div class="ip-helper-box" id="ip-helper-box">
+          <div class="ip-helper-row">
+            <div class="ip-helper-meta">
+              <span class="small muted">현재 내 공인 IP</span>
+              <strong id="public-ip-value" class="ip-value">${window.__DEMO_API__ ? "로컬 실행 시 확인 가능" : "확인 중..."}</strong>
+            </div>
+            <div class="ip-helper-actions">
+              <button type="button" class="button quiet" id="copy-public-ip" disabled>복사</button>
+              <button type="button" class="button quiet" id="refresh-public-ip"${window.__DEMO_API__ ? " disabled" : ""}>새로고침</button>
+            </div>
+          </div>
+          <p class="small muted">증권사 포털의 허용 IP 목록에 위 주소를 등록하세요.</p>
+        </div>` : ""}
         ${b.fields.map(field).join("")}
         <div class="field"><label for="connect-environment">환경</label><select id="connect-environment" name="environment" aria-describedby="hint-environment">${envKeys.map(key => `<option value="${key}"${key === environment ? " selected" : ""}>${settings.environments[key]}</option>`).join("")}</select><p class="small muted" id="hint-environment">${html(b.environmentHint)}</p></div>
         <p class="small muted">연결 테스트: ${html(b.testSummary)}. 성공하면 키를 Windows 자격 증명 관리자에 저장하고, 실패하면 저장하지 않습니다.</p>
@@ -2082,6 +2095,40 @@ function openConnect(id, mode) {
     </div>`;
   editor.showModal();
   (mode === "form" ? $("#connect-form input") : $("#guide-title")).focus();
+  if (b.needsPublicIp && !window.__DEMO_API__) {
+    const valEl = $("#public-ip-value"), copyBtn = $("#copy-public-ip"), refBtn = $("#refresh-public-ip");
+    let currentIp = "";
+    const fetchIp = async () => {
+      if (!valEl) return;
+      valEl.textContent = "확인 중...";
+      if (copyBtn) copyBtn.disabled = true;
+      if (refBtn) refBtn.disabled = true;
+      try {
+        const res = await api("network/public-ip", { timeout: 8000 });
+        currentIp = res.ip || "";
+        valEl.textContent = currentIp || "확인 실패";
+        if (copyBtn) copyBtn.disabled = !currentIp;
+      } catch {
+        currentIp = "";
+        valEl.textContent = "확인 실패";
+      } finally {
+        if (refBtn) refBtn.disabled = false;
+      }
+    };
+    copyBtn?.addEventListener("click", async () => {
+      if (!currentIp) return;
+      try {
+        await navigator.clipboard.writeText(currentIp);
+        copyBtn.textContent = "복사됨";
+        announce(`공인 IP(${currentIp})를 복사했습니다. 증권사 포털에 붙여넣기 하세요.`);
+        setTimeout(() => { if (copyBtn) copyBtn.textContent = "복사"; }, 1800);
+      } catch {
+        announce(`공인 IP: ${currentIp}`);
+      }
+    });
+    refBtn?.addEventListener("click", fetchIp);
+    fetchIp();
+  }
   $("#connect-form").addEventListener("submit", async e => {
     e.preventDefault();
     const form = e.currentTarget, button = $("#connect-test"), output = $("#connect-result");

@@ -3386,6 +3386,42 @@ dialog::backdrop {
   gap: var(--s5);
   margin-top: 0;
 }
+.ip-helper-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--bg-soft, var(--surface-2));
+  border: 1px solid var(--line);
+}
+.ip-helper-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.ip-helper-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ip-value {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 14px;
+  letter-spacing: 0.01em;
+}
+.ip-helper-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ip-helper-actions .button {
+  min-height: 32px;
+  padding: 0 10px;
+  font-size: 12px;
+}
 
 .broker-grid > .empty {
   grid-column: 1 / -1;

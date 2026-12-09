@@ -59,6 +59,17 @@ describe("증권사별 토큰 요청", () => {
     expect(req.init.headers["Content-Type"]).toBe("application/x-www-form-urlencoded");
     expect(Object.fromEntries(new URLSearchParams(req.init.body))).toEqual({ grant_type: "client_credentials", client_id: KEY, client_secret: SECRET });
   });
+  test("LS·메리츠·KB 토큰 요청 규격 검증", () => {
+    const ls = tokenRequest("ls", "real", creds);
+    expect(ls.url).toBe("https://openapi.ls-sec.co.kr:8080/oauth2/token");
+    expect(Object.fromEntries(new URLSearchParams(ls.init.body))).toEqual({ grant_type: "client_credentials", appkey: KEY, appsecretkey: SECRET, scope: "oob" });
+    const meritz = tokenRequest("meritz", "real", creds);
+    expect(meritz.url).toBe("https://openapi.imeritz.com:9443/oauth2/token");
+    expect(Object.fromEntries(new URLSearchParams(meritz.init.body))).toEqual({ grant_type: "client_credentials", client_id: KEY, client_secret: SECRET, scope: "login" });
+    const kb = tokenRequest("kb", "real", creds);
+    expect(kb.url).toBe("https://developer.kbsec.com:32484/oauth2/token");
+    expect(JSON.parse(kb.init.body)).toEqual({ grant_type: "client_credentials", appkey: KEY, appsecret: SECRET });
+  });
   test("KIS 잔고조회는 GET, 실전 TTTC8434R / 모의 VTTC8434R", () => {
     const creds2 = { ...creds, cano: CANO, productCode: "01" };
     const real = kisBalanceRequest("real", creds2, TOKEN), mock = kisBalanceRequest("mock", creds2, TOKEN);
@@ -82,10 +93,10 @@ describe("설정 API", () => {
   let ctx;
   beforeEach(() => { ctx = setup(kisOk); });
 
-  test("처음에는 네 증권사 모두 연결 안 됨, 응답에 비밀값 없음", async () => {
+  test("처음에는 일곱 증권사 모두 연결 안 됨, 응답에 비밀값 없음", async () => {
     const { status, body } = await ctx.send("/api/settings");
     expect(status).toBe(200);
-    expect(body.brokers.map(b => [b.id, b.connection.status])).toEqual([["kis", "none"], ["kiwoom", "none"], ["nh", "none"], ["toss", "none"]]);
+    expect(body.brokers.map(b => [b.id, b.connection.status])).toEqual([["kis", "none"], ["kiwoom", "none"], ["nh", "none"], ["toss", "none"], ["ls", "none"], ["meritz", "none"], ["kb", "none"]]);
   });
 
   test("KIS 연결 테스트 성공: 마스킹 계좌, 읽은 잔고, 비밀값은 저장소에만", async () => {
@@ -590,5 +601,51 @@ describe("설정 API", () => {
     const connAfter = (await send2("/api/settings")).body.brokers[0].connection;
     expect(connAfter.status).toBe("connected");
     expect(connAfter.message).toBeNull();
+  });
+
+  test("LS·메리츠(국내+미국)·KB 연결 테스트, 잔고·예수금 합산 동기화 및 공인 IP 조회", async () => {
+    ctx = setup((url, init) => {
+      if (url.startsWith("https://api.ipify.org")) return json({ ip: "203.0.113.42" });
+      if (url === "https://openapi.ls-sec.co.kr:8080/oauth2/token") return json({ access_token: "ls_tok", expires_in: 86400 });
+      if (url === "https://openapi.ls-sec.co.kr:8080/stock/accno") {
+        expect(init.headers.tr_cd).toBe("t0424");
+        return json({ rsp_cd: "00000", t0424OutBlock: { sunamt1: "150000" }, t0424OutBlock1: [{ expcode: "005930", hname: "삼성전자", janqty: "5", pamt: "60000", price: "70000" }] });
+      }
+      if (url === "https://openapi.imeritz.com:9443/oauth2/token") return json({ access_token: "mz_tok", expires_in: 43200 });
+      if (url === "https://openapi.imeritz.com:9443/accounts/v1/me/deposit") {
+        expect(init.headers.mac_address).toMatch(/^[0-9A-F]{12}$/);
+        return json({ rsp_cd: "0000", data: { d2_aft_tfam: "250000" } });
+      }
+      if (url === "https://openapi.imeritz.com:9443/accounts/v1/me/holdings") {
+        return json({ rsp_cd: "0000", data: [{ iscd: "069500", isnm: "KODEX 200", rmnd_qty: "10", byng_unpr: "35000", psnt_prc: "38000" }] });
+      }
+      if (url === "https://openapi.imeritz.com:9443/accounts/v1/me/overseas/holdings") {
+        return json({ rsp_cd: "0000", data: [{ ovrs_stck_symb_iscd: "AAPL", isnm: "Apple", rmnd_dqty: "2", avrg_unpr: "180", psnt_prc: "200", crcd: "USD", exrt: "1300" }] });
+      }
+      if (url === "https://developer.kbsec.com:32484/oauth2/token") return json({ access_token: "kb_tok", expires_in: 86400 });
+      if (url === "https://developer.kbsec.com:32484/api/v1/ssqm1801") {
+        return json({ dataHeader: { rsp_cd: "00000", tr_cont: "N" }, dataBody: { dncl: "100000", list: [{ is_cd: "035420", is_nm: "NAVER", hld_qty: "2", pchs_amt: "400000", evlu_amt: "440000" }] } });
+      }
+      return json({ error: `unexpected ${url}` }, 404);
+    });
+
+    const ipRes = await ctx.send("/api/network/public-ip");
+    expect(ipRes.status).toBe(200);
+    expect(ipRes.body).toEqual({ ip: "203.0.113.42" });
+
+    expect((await ctx.send("/api/settings/ls/test", "POST", { environment: "real", appKey: KEY, appSecret: SECRET })).status).toBe(200);
+    expect((await ctx.send("/api/settings/meritz/test", "POST", { environment: "real", appKey: KEY, appSecret: SECRET })).status).toBe(200);
+    expect((await ctx.send("/api/settings/kb/test", "POST", { environment: "real", appKey: KEY, appSecret: SECRET, cano: "1234567890", productCode: "01" })).status).toBe(200);
+
+    const all = await ctx.send("/api/settings/sync-all", "POST", {});
+    expect(all.status).toBe(200);
+    expect(all.body.okCount).toBe(3);
+
+    const st = (await ctx.send("/api/state")).body;
+    expect(st.dataMode).toBe("live");
+    // LS 350,000 + 메리츠(380,000 + 2*200*1300=520,000) + KB 440,000 = 1,690,000원
+    expect(st.summary.valueKrw).toBe(1690000);
+    // 예수금: LS 150,000 + 메리츠 250,000 + KB 100,000 = 500,000원
+    expect(st.banking.brokerCashKrw).toBe(500000);
   });
 });

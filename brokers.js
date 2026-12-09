@@ -1,9 +1,24 @@
 // 증권사 Open API 연결: 토큰 발급과 조회 전용 잔고 동기화. 매매 기능은 넣지 않는다.
-// 앱키·시크릿·계좌번호 전체는 OS 자격 증명 저장소(Bun.secrets)에만, 토큰은 메모리에만 둔다.
+// 앱키·시크릿·계좌번호·토큰 캐시는 OS 자격 증명 저장소(Bun.secrets)에만 보관한다.
+import { networkInterfaces } from "node:os";
 import { syncBrokerHoldings, getTradeSyncConfig, upsertBrokerExecutions, getDividendSyncConfig, upsertBrokerDividends } from "./db.js";
 const SERVICE = "jasanrok";
 const TIMEOUT_MS = 10000;
 const REUSE_MARGIN_MS = 60000;
+
+function localMacAddress() {
+  try {
+    const ifaces = networkInterfaces();
+    for (const list of Object.values(ifaces)) {
+      for (const info of (list || [])) {
+        if (!info.internal && info.mac && info.mac !== "00:00:00:00:00:00") {
+          return info.mac.replace(/[^0-9a-fA-F]/g, "").toUpperCase().slice(0, 12);
+        }
+      }
+    }
+  } catch {}
+  return "000000000000";
+}
 
 const BASE = {
   // KIS 도메인: 공식 샘플 kis_devlp.yaml (https://github.com/koreainvestment/open-trading-api)
@@ -12,7 +27,13 @@ const BASE = {
   // NH 접근토큰은 운영 서버에서만 발급하고 모의 호출에도 같은 토큰을 쓴다.
   nh: { real: "https://api.nhplug.com:8443", mock: "https://api.nhplug.com:8443" },
   // 토스증권 Open API: 실전 단일 서버 (https://developers.tossinvest.com)
-  toss: { real: "https://openapi.tossinvest.com" }
+  toss: { real: "https://openapi.tossinvest.com" },
+  // LS증권 Open API: 실전/모의 동일 도메인 (앱키로 구분)
+  ls: { real: "https://openapi.ls-sec.co.kr:8080", mock: "https://openapi.ls-sec.co.kr:8080" },
+  // 메리츠증권 Open API: 실전 단일 서버 (https://openapi.imeritz.com)
+  meritz: { real: "https://openapi.imeritz.com:9443" },
+  // KB증권 Open API: 실전 단일 서버 (https://developer.kbsec.com:32484)
+  kb: { real: "https://developer.kbsec.com:32484" }
 };
 const NH_DATA_BASE = { real: "https://api.nhplug.com:8443", mock: "https://moapi.nhplug.com:8443" };
 
@@ -52,6 +73,7 @@ export const BROKERS = [
   },
   {
     id: "kiwoom", name: "키움증권", service: "키움 REST API",
+    needsPublicIp: true,
     needs: "앱키 · 시크릿키 · 공인 IP 등록",
     testSummary: "접근토큰 발급(au10001)만",
     fields: [keyField("앱키"), secretField("시크릿키")],
@@ -108,6 +130,7 @@ export const BROKERS = [
   {
     id: "toss", name: "토스증권", service: "Toss Securities Open API (REST)",
     environments: ["real"],
+    needsPublicIp: true,
     needs: "클라이언트 ID · 클라이언트 시크릿 · 허용 IP 등록",
     testSummary: "접근토큰 발급 + 계좌 조회 1회",
     fields: [keyField("클라이언트 ID (Client ID)"), secretField("클라이언트 시크릿 (Client Secret)")],
@@ -130,6 +153,82 @@ export const BROKERS = [
       ["자주 묻는 질문 (FAQ)", "https://developers.tossinvest.com/docs/faq"],
       ["토스증권 WTS", "https://www.tossinvest.com"]
     ]
+  },
+  {
+    id: "ls", name: "LS증권", service: "LS OpenAPI (REST)",
+    needs: "앱키 · 앱시크릿",
+    testSummary: "접근토큰 발급 + 주식잔고2(t0424) 조회 1회",
+    fields: [keyField("앱키 (App Key)"), secretField("앱시크릿 (App Secret)")],
+    environmentHint: "실전·모의 도메인(openapi.ls-sec.co.kr:8080)은 같으며, 발급받은 앱키 성격에 따라 계좌가 구분됩니다.",
+    steps: [
+      "LS증권(구 이베스트투자증권) 주식 계좌를 준비합니다.",
+      "LS증권 Open API 포털(openapi.ls-sec.co.kr)에 로그인해 Open API 서비스를 신청합니다.",
+      "계좌를 선택해 App Key와 App Secret Key를 발급받습니다.",
+      "모의투자를 쓰려면 모의투자 신청 후 모의 전용 앱키를 발급받으세요.",
+      "연결하기 양식에 앱키와 앱시크릿을 입력하고 연결 테스트를 누릅니다."
+    ],
+    notes: [
+      "국내 주식·ETF 보유잔고와 추정 D+2 예수금을 t0424(주식잔고2) API로 조회합니다.",
+      "접근토큰은 OS 자격 증명 저장소에 캐싱되어 만료 시 자동 재발급됩니다.",
+      "매수·매도 체결내역 및 배당 자동 수집은 추후 확장 예정이며, 현재는 보유잔고·예수금 자동 동기화를 지원합니다."
+    ],
+    links: [
+      ["LS증권 Open API 포털", "https://openapi.ls-sec.co.kr"],
+      ["LS OpenAPI 가이드", "https://openapi.ls-sec.co.kr/apiservice"]
+    ]
+  },
+  {
+    id: "meritz", name: "메리츠증권", service: "Meritz Open API (REST)",
+    environments: ["real"],
+    needs: "앱키 · 앱시크릿 (계좌 자동 연동)",
+    testSummary: "접근토큰 발급 + 예수금 조회 1회",
+    fields: [keyField("앱키 (App Key)"), secretField("앱시크릿 (App Secret)")],
+    environmentHint: "메리츠증권 Open API는 실전 서버(openapi.imeritz.com:9443) 단일 환경만 제공합니다.",
+    steps: [
+      "메리츠증권 Super365 또는 종합매매 계좌를 준비합니다. (금융상품 전용계좌 제외)",
+      "메리츠증권 Open API 포털(openapi.imeritz.com)에 로그인해 Open API 이용 신청을 합니다.",
+      "계좌에 연동된 App Key와 App Secret을 발급받습니다. (계좌번호가 앱키에 자동 바인딩됩니다.)",
+      "연결하기 양식에 앱키와 앱시크릿을 입력하고 연결 테스트를 누릅니다."
+    ],
+    notes: [
+      "국내 주식·ETF, 해외(미국) 주식·ETF 보유잔고 및 원화 예수금을 자동으로 함께 동기화합니다.",
+      "접근토큰 유효기간은 12시간이며 만료(EGW00121·EGW00123) 시 자동 재발급됩니다.",
+      "필수 단말 MAC 주소 헤더(mac_address)는 이 PC의 네트워크 인터페이스에서 자동으로 채워집니다.",
+      "Open API 이용 요금은 무료이며 본인 투자 목적 외 제3자 배포는 금지됩니다."
+    ],
+    links: [
+      ["메리츠증권 Open API 포털", "https://openapi.imeritz.com"],
+      ["공식 API 신청 안내", "https://openapi.imeritz.com/api-apply"],
+      ["공식 Python 예제 (GitHub)", "https://github.com/meritz-securities/open-api"]
+    ]
+  },
+  {
+    id: "kb", name: "KB증권", service: "KB증권 Open API (REST)",
+    environments: ["real"],
+    needsPublicIp: true,
+    needs: "앱키 · 앱시크릿 · 계좌번호(10+2)",
+    testSummary: "접근토큰 발급 + 보유주식 조회(SSQM1801) 1회",
+    fields: [
+      keyField("앱키 (App Key)"),
+      secretField("앱시크릿 (App Secret)"),
+      { name: "cano", label: "계좌번호 앞 10자리", type: "text", pattern: "\\d{10}", inputmode: "numeric" },
+      { name: "productCode", label: "상품코드 (뒤 2자리)", type: "text", pattern: "\\d{2}", inputmode: "numeric", value: "01", hint: "종합위탁 계좌는 보통 01입니다." }
+    ],
+    environmentHint: "KB증권 개인용 Open API(developer.kbsec.com:32484) 실전 환경 기준으로 연결합니다.",
+    steps: [
+      "KB증권 종합위탁 계좌를 준비합니다.",
+      "KB증권 Open API 포털에서 개인용 Open API 서비스를 신청하고 약관에 동의합니다.",
+      "발급받은 App Key와 App Secret을 확인하고, 보안 설정(해외 IP 차단 등)을 확인합니다.",
+      "연결하기 양식에 앱키, 앱시크릿, 계좌번호 앞 10자리와 상품코드 2자리를 입력해 연결 테스트를 누릅니다."
+    ],
+    notes: [
+      "국내 주식·ETF 보유잔고와 예수금을 SSQM1801(보유주식 조회) API로 조회합니다.",
+      "접근토큰은 OS 자격 증명 저장소에 캐싱되며 만료 시 자동 재발급됩니다.",
+      "해외 IP 접속 차단 등 KB증권 포털 보안 정책에 따라 VPN 사용 시 연결이 제한될 수 있습니다."
+    ],
+    links: [
+      ["KB증권 Open API 포털", "https://openapi.kbsec.com"]
+    ]
   }
 ];
 const byId = Object.fromEntries(BROKERS.map(b => [b.id, b]));
@@ -142,6 +241,17 @@ export function tokenRequest(broker, environment, creds) {
   if (broker === "toss") {
     const form = new URLSearchParams({ grant_type: "client_credentials", client_id: creds.appKey, client_secret: creds.appSecret });
     return { url: `${base}/oauth2/token`, init: { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: form.toString() } };
+  }
+  if (broker === "ls") {
+    const form = new URLSearchParams({ grant_type: "client_credentials", appkey: creds.appKey, appsecretkey: creds.appSecret, scope: "oob" });
+    return { url: `${base}/oauth2/token`, init: { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: form.toString() } };
+  }
+  if (broker === "meritz") {
+    const form = new URLSearchParams({ grant_type: "client_credentials", client_id: creds.appKey, client_secret: creds.appSecret, scope: "login" });
+    return { url: `${base}/oauth2/token`, init: { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: form.toString() } };
+  }
+  if (broker === "kb") {
+    return { url: `${base}/oauth2/token`, init: { method: "POST", headers: { "Content-Type": "application/json; charset=utf-8" }, body: JSON.stringify({ grant_type: "client_credentials", appkey: creds.appKey, appsecret: creds.appSecret }) } };
   }
   const query = new URLSearchParams({ appkey: creds.appKey, appsecretkey: creds.appSecret, grant_type: "client_credentials", scope: "oob" });
   return { url: `${base}/oauth2/token?${query}`, init: { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" } } };
@@ -205,6 +315,60 @@ export function tossBuyingPowerRequest(token, accountSeq, currency = "KRW") {
   return {
     url: `${BASE.toss.real}/api/v1/buying-power?${query}`,
     init: { method: "GET", headers: { Authorization: `Bearer ${token}`, "X-Tossinvest-Account": String(accountSeq) } }
+  };
+}
+
+// LS증권 OpenAPI 주식잔고2(t0424): POST /stock/accno
+export function lsBalanceRequest(environment, token, ctsExpcode = "", trCont = "N") {
+  return {
+    url: `${BASE.ls[environment]}/stock/accno`,
+    init: {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        authorization: `Bearer ${token}`,
+        tr_cd: "t0424",
+        tr_cont: trCont,
+        tr_cont_key: ""
+      },
+      body: JSON.stringify({
+        t0424InBlock: { prcgb: "1", chegb: "2", dangb: "0", charge: "1", cts_expcode: ctsExpcode }
+      })
+    }
+  };
+}
+
+// 메리츠증권 Open API 예수금·국내/해외 보유종목 조회 (조회 전용, 앱키 계좌 바인딩)
+export function meritzDepositRequest(token, mac) {
+  return {
+    url: `${BASE.meritz.real}/accounts/v1/me/deposit`,
+    init: { method: "GET", headers: { authorization: `Bearer ${token}`, mac_address: mac } }
+  };
+}
+export function meritzHoldingsRequest(token, mac) {
+  return {
+    url: `${BASE.meritz.real}/accounts/v1/me/holdings`,
+    init: { method: "GET", headers: { authorization: `Bearer ${token}`, mac_address: mac } }
+  };
+}
+export function meritzOverseasHoldingsRequest(token, mac) {
+  return {
+    url: `${BASE.meritz.real}/accounts/v1/me/overseas/holdings`,
+    init: { method: "GET", headers: { authorization: `Bearer ${token}`, mac_address: mac } }
+  };
+}
+
+// KB증권 Open API 보유주식 조회(SSQM1801): POST /api/v1/ssqm1801
+export function kbBalanceRequest(creds, token, trCont = "", nxtKey = "") {
+  const dataBody = { acnt_no: creds.cano, prdt_cd: creds.productCode, inq_clsf: "0", mkt_tm_ccd: "1" };
+  if (nxtKey) dataBody.nxt_key = nxtKey;
+  return {
+    url: `${BASE.kb.real}/api/v1/ssqm1801`,
+    init: {
+      method: "POST",
+      headers: { "Content-Type": "application/json; charset=UTF-8", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ dataHeader: { tr_cd: "SSQM1801", tr_cont: trCont }, dataBody })
+    }
   };
 }
 
@@ -398,6 +562,7 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
       const msg = String(body?.msg1 || body?.error_description || "");
       if (code === "EGW00123" || /만료.*token|token.*만료/i.test(msg)) return true;
     }
+    if (id === "meritz" && ["EGW00121", "EGW00123"].includes(String(body?.rsp_cd || ""))) return true;
     if (id === "kiwoom" && body?.return_code === 8005) return true;
     return false;
   }
@@ -455,6 +620,25 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
       const chosen = body.result.find(a => a.accountType === "BROKERAGE") || body.result[0];
       if (chosen?.accountNo) accountMasked = `****${String(chosen.accountNo).slice(-4)}`;
       steps.push({ label: "계좌 조회", detail: `연동 계좌 ${body.result.length}개${accountMasked ? ` (${accountMasked})` : ""}` });
+    } else if (id === "ls") {
+      const { response, body, text } = await callAuthed(id, environment, creds, tokRef, t => lsBalanceRequest(environment, t), "주식잔고2(t0424) 조회", steps, persist);
+      if (!response.ok || (body?.rsp_cd && body.rsp_cd !== "00000")) throw new BrokerError(`주식잔고 조회 실패 · ${describe(response.status, body, text)}`);
+      const list = Array.isArray(body?.t0424OutBlock1) ? body.t0424OutBlock1.filter(r => Number(r.janqty) > 0) : [];
+      steps.push({ label: "주식잔고2(t0424)", detail: `보유 ${list.length}종목` });
+    } else if (id === "meritz") {
+      const mac = localMacAddress();
+      const { response, body, text } = await callAuthed(id, environment, creds, tokRef, t => meritzDepositRequest(t, mac), "예수금 조회", steps, persist);
+      const okCodes = ["0000", "0001", "5620", "5762", "5766", "5820", "5822"];
+      if (!response.ok || (body?.rsp_cd && !okCodes.includes(String(body.rsp_cd)))) throw new BrokerError(`예수금 조회 실패 · ${describe(response.status, body, text)}`);
+      const d = body?.data || {};
+      const cash = d.d2_aft_tfam ?? d.tfam;
+      steps.push({ label: "예수금 조회", detail: cash !== undefined ? `예수금 ${won(cash)}` : "계좌 연결 확인 완료" });
+    } else if (id === "kb") {
+      const { response, body, text } = await callAuthed(id, environment, creds, tokRef, t => kbBalanceRequest(creds, t), "보유주식 조회(SSQM1801)", steps, persist);
+      const rspCd = String(body?.dataHeader?.rsp_cd ?? "");
+      if (!response.ok || (rspCd && rspCd !== "00000")) throw new BrokerError(`보유주식 조회 실패 · ${describe(response.status, body?.dataHeader || body, text)}`);
+      const list = Array.isArray(body?.dataBody?.list) ? body.dataBody.list.filter(r => Number(r.hld_qty) > 0) : [];
+      steps.push({ label: "보유주식 조회", detail: `보유 ${list.length}종목` });
     }
     return { steps, accountMasked };
   }
@@ -487,6 +671,19 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
   const serviceApi = {
     list() {
       return { brokers: BROKERS.map(b => ({ ...b, connection: connection(rowOf(b.id)) })), environments: ENVIRONMENTS };
+    },
+    async publicIp() {
+      for (const url of ["https://api.ipify.org?format=json", "https://ifconfig.me/ip"]) {
+        try {
+          const r = await fetchImpl(url, { method: "GET", signal: AbortSignal.timeout(4000) });
+          if (!r.ok) continue;
+          const text = (await r.text()).trim();
+          let ip = text;
+          if (text.startsWith("{")) { try { ip = String(JSON.parse(text).ip || "").trim(); } catch {} }
+          if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(ip) || /^[0-9a-fA-F:]+$/.test(ip)) return { ip };
+        } catch {}
+      }
+      throw new Error("현재 공인 IP를 확인하지 못했습니다. 인터넷 연결을 확인하세요.");
     },
     test(id, raw) {
       return guarded(id, async broker => {
@@ -726,6 +923,141 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
                 });
               }
             }
+          } else if (id === "ls") {
+            let cts = "", trCont = "N";
+            for (let page = 0; page < 5; page++) {
+              const { response, body, text } = await callAuthed(id, row.environment, creds, tokRef, t => lsBalanceRequest(row.environment, t, cts, trCont), "주식잔고2(t0424) 조회", steps);
+              if (!response.ok || (body?.rsp_cd && body.rsp_cd !== "00000")) throw new BrokerError(`주식잔고 조회 실패 · ${describe(response.status, body, text)}`);
+              if (page === 0) {
+                const out = body?.t0424OutBlock || {};
+                const rawLsCash = [out.sunamt1, out.sunamt].find(v => v !== undefined && v !== null && String(v).trim() !== "" && Number.isFinite(Number(v)));
+                if (rawLsCash !== undefined) {
+                  cashItems.push({
+                    externalKey: `ls:KRW:${row.environment}`,
+                    name: `원화 예수금 (${accountLabel})`,
+                    currency: "KRW",
+                    balance: Math.max(0, Number(rawLsCash))
+                  });
+                }
+              }
+              for (const r of (Array.isArray(body?.t0424OutBlock1) ? body.t0424OutBlock1 : [])) {
+                const qty = Number(r.janqty);
+                if (qty > 0) {
+                  const symbol = String(r.expcode || "").trim().replace(/^A/, "");
+                  const curP = Math.abs(Number(r.price)) || 0;
+                  const avgP = Number(r.pamt) > 0 ? Number(r.pamt) : (Number(r.mamt) > 0 ? Number(r.mamt) / qty : curP);
+                  items.push({
+                    symbol,
+                    name: String(r.hname || symbol).trim(),
+                    quantity: qty,
+                    avgPrice: avgP || curP || 1,
+                    currentPrice: curP || avgP || 1,
+                    currency: "KRW",
+                    fxRate: 1
+                  });
+                }
+              }
+              const nextCont = response.headers.get("tr_cont");
+              cts = String(body?.t0424OutBlock?.cts_expcode || "").trim();
+              if (nextCont !== "Y" || !cts) break;
+              trCont = "Y";
+            }
+          } else if (id === "meritz") {
+            const mac = localMacAddress();
+            const okCodes = ["0000", "0001", "5620", "5762", "5766", "5820", "5822"];
+            const depRes = await callAuthed(id, row.environment, creds, tokRef, t => meritzDepositRequest(t, mac), "예수금 조회", steps);
+            if (!depRes.response.ok || (depRes.body?.rsp_cd && !okCodes.includes(String(depRes.body.rsp_cd)))) {
+              throw new BrokerError(`예수금 조회 실패 · ${describe(depRes.response.status, depRes.body, depRes.text)}`);
+            }
+            const dep = depRes.body?.data || {};
+            const rawMeritzCash = [dep.d2_aft_tfam, dep.tfam].find(v => v !== undefined && v !== null && String(v).trim() !== "" && Number.isFinite(Number(v)));
+            if (rawMeritzCash !== undefined) {
+              cashItems.push({
+                externalKey: `meritz:KRW:real`,
+                name: `원화 예수금 (${accountLabel})`,
+                currency: "KRW",
+                balance: Math.max(0, Number(rawMeritzCash))
+              });
+            }
+            const domRes = await callAuthed(id, row.environment, creds, tokRef, t => meritzHoldingsRequest(t, mac), "국내 보유종목 조회", steps);
+            if (!domRes.response.ok || (domRes.body?.rsp_cd && !okCodes.includes(String(domRes.body.rsp_cd)))) {
+              throw new BrokerError(`국내 보유종목 조회 실패 · ${describe(domRes.response.status, domRes.body, domRes.text)}`);
+            }
+            for (const r of (Array.isArray(domRes.body?.data) ? domRes.body.data : [])) {
+              const qty = Number(r.rmnd_qty);
+              if (qty > 0) {
+                const symbol = String(r.iscd || "").trim().replace(/^A/, "");
+                items.push({
+                  symbol,
+                  name: String(r.isnm || symbol).trim(),
+                  quantity: qty,
+                  avgPrice: Number(r.byng_unpr) || Number(r.psnt_prc) || 1,
+                  currentPrice: Number(r.psnt_prc) || Number(r.byng_unpr) || 1,
+                  currency: "KRW",
+                  fxRate: 1
+                });
+              }
+            }
+            try {
+              const ovsRes = await callAuthed(id, row.environment, creds, tokRef, t => meritzOverseasHoldingsRequest(t, mac), "해외 보유종목 조회", steps);
+              if (ovsRes.response.ok && (!ovsRes.body?.rsp_cd || okCodes.includes(String(ovsRes.body.rsp_cd)))) {
+                for (const r of (Array.isArray(ovsRes.body?.data) ? ovsRes.body.data : [])) {
+                  const qty = Number(r.rmnd_dqty ?? r.rmnd_qty);
+                  if (qty > 0) {
+                    const symbol = String(r.ovrs_stck_symb_iscd || r.iscd || "").trim();
+                    const currency = String(r.crcd || "USD").toUpperCase() === "KRW" ? "KRW" : "USD";
+                    const exrt = Number(r.exrt) > 0 ? Number(r.exrt) : null;
+                    if (exrt && !syncedUsdRate && currency === "USD") syncedUsdRate = exrt;
+                    items.push({
+                      symbol,
+                      name: String(r.isnm || symbol).trim(),
+                      quantity: qty,
+                      avgPrice: Number(r.avrg_unpr) || Number(r.psnt_prc) || 1,
+                      currentPrice: Number(r.psnt_prc) || Number(r.avrg_unpr) || 1,
+                      currency,
+                      fxRate: currency === "USD" ? (exrt || syncedUsdRate || 1315) : 1
+                    });
+                  }
+                }
+              }
+            } catch {}
+          } else if (id === "kb") {
+            accountLabel = `API 실전 (${maskAccount(creds.cano, creds.productCode)})`;
+            let trCont = "", nxtKey = "";
+            for (let page = 0; page < 5; page++) {
+              const { response, body, text } = await callAuthed(id, row.environment, creds, tokRef, t => kbBalanceRequest(creds, t, trCont, nxtKey), "보유주식 조회(SSQM1801)", steps);
+              const rspCd = String(body?.dataHeader?.rsp_cd ?? "");
+              if (!response.ok || (rspCd && rspCd !== "00000")) throw new BrokerError(`보유주식 조회 실패 · ${describe(response.status, body?.dataHeader || body, text)}`);
+              const dbBody = body?.dataBody || {};
+              if (page === 0 && dbBody.dncl !== undefined && dbBody.dncl !== null && String(dbBody.dncl).trim() !== "" && Number.isFinite(Number(dbBody.dncl))) {
+                cashItems.push({
+                  externalKey: `kb:KRW:${maskAccount(creds.cano, creds.productCode)}`,
+                  name: `원화 예수금 (${accountLabel})`,
+                  currency: "KRW",
+                  balance: Math.max(0, Number(dbBody.dncl))
+                });
+              }
+              for (const r of (Array.isArray(dbBody.list) ? dbBody.list : [])) {
+                const qty = Number(r.hld_qty);
+                if (qty > 0) {
+                  const symbol = String(r.is_cd || "").trim().replace(/^A/, "");
+                  const avgP = Number(r.pchs_unpr) || (Number(r.pchs_amt) > 0 ? Number(r.pchs_amt) / qty : 0);
+                  const curP = Number(r.cur_prc) || (Number(r.evlu_amt) > 0 ? Number(r.evlu_amt) / qty : avgP);
+                  items.push({
+                    symbol,
+                    name: String(r.is_nm || symbol).trim(),
+                    quantity: qty,
+                    avgPrice: avgP || curP || 1,
+                    currentPrice: curP || avgP || 1,
+                    currency: "KRW",
+                    fxRate: 1
+                  });
+                }
+              }
+              nxtKey = String(dbBody.nxt_key || "").trim();
+              if (body?.dataHeader?.tr_cont !== "Y" || !nxtKey) break;
+              trCont = "Y";
+            }
           }
 
           if (!syncedUsdRate) syncedUsdRate = await liveUsdKrw();
@@ -788,6 +1120,9 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
       return guarded(id, async broker => {
         const row = rowOf(id);
         if (!row) throw new Error("저장된 연결이 없습니다. 먼저 연결하기를 완료하세요.");
+        if (["ls", "meritz", "kb"].includes(id)) {
+          return { broker: id, brokerName: broker.name, inserted: 0, buyCount: 0, sellCount: 0, totalCount: 0, fetched: 0, unsupported: true, note: `${broker.name} 체결내역 자동 수집은 추후 지원 예정입니다.`, syncedAt: stamp() };
+        }
         let creds;
         try { creds = JSON.parse(await secrets.get({ service: SERVICE, name: `broker:${id}` }) ?? "null"); }
         catch (e) { throw new Error(`자격 증명 관리자를 읽지 못했습니다 · ${e.message}`); }
@@ -979,8 +1314,8 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
       return guarded(id, async broker => {
         const row = rowOf(id);
         if (!row) throw new Error("저장된 연결이 없습니다. 먼저 연결하기를 완료하세요.");
-        if (id === "kiwoom") {
-          return { broker: id, brokerName: broker.name, inserted: 0, insertedNetKrw: 0, fetched: 0, unsupported: true, note: "키움 REST는 기간별 배당 전용 API를 지원하지 않아 수동 입력을 사용하세요.", syncedAt: stamp() };
+        if (["kiwoom", "ls", "meritz", "kb"].includes(id)) {
+          return { broker: id, brokerName: broker.name, inserted: 0, insertedNetKrw: 0, fetched: 0, unsupported: true, note: `${broker.name} 배당 전용 API 자동 수집은 미지원입니다. 수동 입력을 사용하세요.`, syncedAt: stamp() };
         }
         if (id === "kis" && row.environment !== "real") {
           return { broker: id, brokerName: broker.name, inserted: 0, insertedNetKrw: 0, fetched: 0, unsupported: true, note: "한투 기간별계좌권리현황조회(CTRGA011R)는 실전 환경에서만 지원됩니다.", syncedAt: stamp() };

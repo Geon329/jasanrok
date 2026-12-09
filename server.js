@@ -19,9 +19,10 @@ export function createHandler(db, settings) {
           if(!req.headers.get("content-type")?.startsWith("application/json")) return Response.json({error:"JSON 요청이 필요합니다."},{status:415});
         }
         let result;
-        const broker=url.pathname.match(/^\/api\/settings\/(kis|kiwoom|nh|toss)(?:\/(test|check|sync|sync-trades|sync-dividends))?$/);
+        const broker=url.pathname.match(/^\/api\/settings\/(kis|kiwoom|nh|toss|ls|meritz|kb)(?:\/(test|check|sync|sync-trades|sync-dividends))?$/);
         if(url.pathname==="/api/state"&&req.method==="GET") result=state(db);
         else if(url.pathname==="/api/settings"&&req.method==="GET") result=settings.list();
+        else if(url.pathname==="/api/network/public-ip"&&req.method==="GET") result=await settings.publicIp();
         else if(url.pathname==="/api/settings/sync-all"&&req.method==="POST") result=await settings.syncAll();
         else if(url.pathname==="/api/settings/sync-trades"&&req.method==="POST") result=await settings.syncTradesAll();
         else if(url.pathname==="/api/settings/sync-dividends"&&req.method==="POST") result=await settings.syncDividendsAll();
