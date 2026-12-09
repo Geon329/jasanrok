@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
-import { positions, valuePositions, totals, parseCsv } from "./calculations.js";
+import { positions, valuePositions, totals, parseCsv, valueCashAccounts, cashTotals } from "./calculations.js";
 
 export const AS_OF = "2026-12-07";
 export const START = "2020-12-01";
@@ -20,7 +20,24 @@ export function openDb(path = `${import.meta.dir}/data/assets.sqlite`) {
     CREATE TABLE IF NOT EXISTS app_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS api_executions(id INTEGER PRIMARY KEY AUTOINCREMENT, broker TEXT NOT NULL, brokerName TEXT NOT NULL, accountName TEXT NOT NULL, externalId TEXT NOT NULL, date TEXT NOT NULL, side TEXT NOT NULL CHECK(side IN ('buy','sell')), symbol TEXT NOT NULL, name TEXT NOT NULL, quantity REAL NOT NULL CHECK(quantity>0), price REAL NOT NULL CHECK(price>0), fee REAL NOT NULL DEFAULT 0, currency TEXT NOT NULL DEFAULT 'KRW', fxRate REAL NOT NULL DEFAULT 1, syncedAt TEXT NOT NULL, UNIQUE(broker, externalId));
     CREATE INDEX IF NOT EXISTS api_executions_date ON api_executions(date DESC, id DESC);
-    CREATE TABLE IF NOT EXISTS api_dividend_keys(broker TEXT NOT NULL, externalId TEXT NOT NULL, dividendId INTEGER NOT NULL REFERENCES dividends(id) ON DELETE CASCADE, PRIMARY KEY(broker, externalId));`);
+    CREATE TABLE IF NOT EXISTS api_dividend_keys(broker TEXT NOT NULL, externalId TEXT NOT NULL, dividendId INTEGER NOT NULL REFERENCES dividends(id) ON DELETE CASCADE, PRIMARY KEY(broker, externalId));
+    CREATE TABLE IF NOT EXISTS cash_accounts(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      institution TEXT NOT NULL,
+      name TEXT NOT NULL,
+      category TEXT NOT NULL CHECK(category IN ('checking','deposit','installment','broker_cash')),
+      currency TEXT NOT NULL DEFAULT 'KRW' CHECK(currency IN ('KRW','USD')),
+      principal REAL NOT NULL CHECK(principal>=0),
+      rate REAL NOT NULL DEFAULT 0 CHECK(rate>=0 AND rate<=100),
+      interestType TEXT NOT NULL DEFAULT 'simple' CHECK(interestType IN ('simple','compound')),
+      taxType TEXT NOT NULL DEFAULT 'normal' CHECK(taxType IN ('normal','preferential','taxfree')),
+      startDate TEXT,
+      maturityDate TEXT,
+      paymentDay INTEGER CHECK(paymentDay IS NULL OR (paymentDay>=1 AND paymentDay<=31)),
+      source TEXT NOT NULL DEFAULT 'manual' CHECK(source IN ('seed','manual','api')),
+      externalKey TEXT UNIQUE,
+      memo TEXT NOT NULL DEFAULT ''
+    );`);
   const bcSchema = db.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='broker_connections'").get()?.sql || "";
   if (bcSchema && !bcSchema.includes("'toss'")) {
     db.transaction(() => {
@@ -31,6 +48,7 @@ export function openDb(path = `${import.meta.dir}/data/assets.sqlite`) {
     })();
   }
   if (!db.query("SELECT id FROM accounts LIMIT 1").get()) seed(db);
+  else if (!db.query("SELECT id FROM cash_accounts LIMIT 1").get() && getMeta(db).dataMode === "fake") seedCashAccounts(db);
   return db;
 }
 
@@ -98,10 +116,24 @@ function guessAssetClass(name, currency) {
   return isEtf ? "국내ETF" : "국내주식";
 }
 
+function seedCashAccounts(db) {
+  const cashInsert = db.query(`INSERT INTO cash_accounts(institution, name, category, currency, principal, rate, interestType, taxType, startDate, maturityDate, paymentDay, source, externalKey, memo)
+    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'seed', NULL, ?)`);
+  const seeds = [
+    ["토스뱅크", "토스뱅크 통장 (파킹)", "checking", "KRW", 8500000, 2.0, "simple", "normal", null, null, null, "비상금 및 생활비 파킹"],
+    ["KB국민은행", "KB마이핏 입출금통장", "checking", "KRW", 3200000, 0.1, "simple", "normal", null, null, null, "급여 및 자동이체 계좌"],
+    ["신한은행", "쏠편한 정기예금", "deposit", "KRW", 30000000, 3.45, "simple", "normal", "2026-03-15", "2027-03-15", null, "1년 만기 목돈 예치"],
+    ["카카오뱅크", "자유적금 (월 자동이체)", "installment", "KRW", 1000000, 3.8, "simple", "normal", "2026-04-10", "2027-04-10", 10, "매월 10일 자동이체"],
+    ["NH농협은행", "NH청년도약 적금", "installment", "KRW", 700000, 4.5, "simple", "taxfree", "2025-07-01", "2027-07-01", 1, "비과세 우대 적금"],
+    ["한국투자증권", "해외주식 외화예수금", "broker_cash", "USD", 1200, 0, "simple", "normal", null, null, null, "미국주식 매수 대기자금"]
+  ];
+  for (const row of seeds) cashInsert.run(...row);
+}
+
 export function seed(db) {
   db.transaction(() => {
-    for (const table of ["api_dividend_keys", "trades", "dividends", "daily_prices", "fx_rates", "instruments", "accounts", "api_executions"]) db.run(`DELETE FROM ${table}`);
-    db.run("DELETE FROM sqlite_sequence WHERE name IN ('trades','dividends','api_executions')");
+    for (const table of ["api_dividend_keys", "trades", "dividends", "daily_prices", "fx_rates", "instruments", "accounts", "api_executions", "cash_accounts"]) db.run(`DELETE FROM ${table}`);
+    db.run("DELETE FROM sqlite_sequence WHERE name IN ('trades','dividends','api_executions','cash_accounts')");
     db.run("DELETE FROM app_meta");
     setMeta(db, { dataMode: "fake", asOf: AS_OF, syncedAt: "" });
     const accounts = [[1,"키움증권","종합 위탁"],[2,"한국투자증권","중개형 ISA"],[3,"NH 나무","연금저축"],[4,"한국투자증권","해외주식"]];
@@ -157,6 +189,7 @@ export function seed(db) {
         dividendInsert.run(4,3,date,113+month,Math.round((113+month)*15)/100,usd);
       }
     }
+    seedCashAccounts(db);
   })();
 }
 
@@ -206,13 +239,65 @@ export function state(db) {
   const latestFxRows = fxRates.filter(f=>f.date===asOf);
   const connectedBrokers = db.query("SELECT count(*) n FROM broker_connections WHERE status='connected'").get()?.n || 0;
   const apiExecutions = db.query("SELECT * FROM api_executions ORDER BY date DESC, id DESC LIMIT 500").all();
-  return {asOf,dataMode:meta.dataMode,syncedAt:meta.syncedAt,autoSyncMinutes:meta.autoSyncMinutes,autoTradeSync:meta.autoTradeSync,tradeSyncDays:meta.tradeSyncDays,tradeSyncedAt:meta.tradeSyncedAt,autoDividendSync:meta.autoDividendSync,dividendSyncDays:meta.dividendSyncDays,dividendSyncedAt:meta.dividendSyncedAt,connectedBrokers,accounts,instruments,trades,dividends,holdings,summary,trend,bonds,apiExecutions,fxRates:latestFxRows.length?latestFxRows:[{currency:"USD",date:asOf,rate:1430}]};
+  const cashAccounts = all(db, "cash_accounts");
+  const cashHoldings = valueCashAccounts(cashAccounts, asOf, lastFx);
+  const banking = cashTotals(cashHoldings, summary.valueKrw);
+  return {asOf,dataMode:meta.dataMode,syncedAt:meta.syncedAt,autoSyncMinutes:meta.autoSyncMinutes,autoTradeSync:meta.autoTradeSync,tradeSyncDays:meta.tradeSyncDays,tradeSyncedAt:meta.tradeSyncedAt,autoDividendSync:meta.autoDividendSync,dividendSyncDays:meta.dividendSyncDays,dividendSyncedAt:meta.dividendSyncedAt,connectedBrokers,accounts,instruments,trades,dividends,holdings,summary,trend,bonds,apiExecutions,cashAccounts,cashHoldings,banking,fxRates:latestFxRows.length?latestFxRows:[{currency:"USD",date:asOf,rate:1430}]};
 }
 
 const FIELD_LABELS = { accountId: "계좌", instrumentId: "종목", quantity: "수량", price: "단가", fee: "수수료", fxRate: "환율", gross: "세전 금액", tax: "세금" };
 const CSV_REQUIRED = ["broker", "account", "symbol", "date", "side", "quantity", "price", "fee", "fxRate"];
 
+function isValidIsoDate(s) {
+  return typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s) && Number.isFinite(Date.parse(s)) && new Date(`${s}T00:00:00Z`).toISOString().slice(0, 10) === s && s >= "2000-01-01" && s <= "2099-12-31";
+}
+
+export function validateCashAccount(raw) {
+  if (!raw || typeof raw !== "object") throw new Error("입력값을 확인하세요.");
+  const institution = String(raw.institution ?? "").trim();
+  const name = String(raw.name ?? "").trim();
+  if (!institution || institution.length > 60) throw new Error("금융기관 이름을 입력하세요 (최대 60자).");
+  if (!name || name.length > 80) throw new Error("계좌 또는 상품명을 입력하세요 (최대 80자).");
+  const category = String(raw.category ?? "");
+  if (!["checking", "deposit", "installment", "broker_cash"].includes(category)) throw new Error("계좌 구분을 선택하세요.");
+  const currency = String(raw.currency || "KRW");
+  if (!["KRW", "USD"].includes(currency)) throw new Error("통화는 KRW 또는 USD를 선택하세요.");
+
+  if (raw.principal === "" || raw.principal === null || raw.principal === undefined || !Number.isFinite(Number(raw.principal))) {
+    throw new Error("금액: 숫자를 입력하세요.");
+  }
+  const principal = Number(raw.principal);
+  if (["deposit", "installment"].includes(category)) {
+    if (principal <= 0 || principal > 1e14) throw new Error("예·적금 원금(또는 월 납입액)은 0보다 커야 합니다.");
+  } else if (principal < 0 || principal > 1e14) {
+    throw new Error("잔액은 0 이상이어야 합니다.");
+  }
+
+  const rateRaw = raw.rate === "" || raw.rate === null || raw.rate === undefined ? 0 : Number(raw.rate);
+  if (!Number.isFinite(rateRaw) || rateRaw < 0 || rateRaw > 100) throw new Error("연 금리는 0 ~ 100 사이 숫자로 입력하세요.");
+  const interestType = raw.interestType || "simple";
+  if (!["simple", "compound"].includes(interestType)) throw new Error("이자 방식을 선택하세요.");
+  const taxType = raw.taxType || "normal";
+  if (!["normal", "preferential", "taxfree"].includes(taxType)) throw new Error("과세 구분을 선택하세요.");
+
+  let startDate = null, maturityDate = null, paymentDay = null;
+  if (category === "deposit" || category === "installment") {
+    startDate = String(raw.startDate ?? "").trim();
+    maturityDate = String(raw.maturityDate ?? "").trim();
+    if (!isValidIsoDate(startDate)) throw new Error("가입일은 유효한 날짜(YYYY-MM-DD)여야 합니다.");
+    if (!isValidIsoDate(maturityDate) || maturityDate <= startDate) throw new Error("만기일은 가입일 이후의 유효한 날짜여야 합니다.");
+    if (category === "installment") {
+      const pRaw = raw.paymentDay === "" || raw.paymentDay === null || raw.paymentDay === undefined ? Number(startDate.slice(8, 10)) : Number(raw.paymentDay);
+      if (!Number.isInteger(pRaw) || pRaw < 1 || pRaw > 31) throw new Error("매월 납입일은 1 ~ 31 사이 정수여야 합니다.");
+      paymentDay = pRaw;
+    }
+  }
+  const memo = String(raw.memo ?? "").trim().slice(0, 200);
+  return { institution, name, category, currency, principal, rate: rateRaw, interestType, taxType, startDate, maturityDate, paymentDay, memo };
+}
+
 export function validate(db, kind, raw) {
+  if (kind === "cash-accounts") return validateCashAccount(raw);
   const fields=kind==="trades"?["accountId","instrumentId","date","side","quantity","price","fee","fxRate"]:["accountId","instrumentId","date","gross","tax","fxRate"];
   const r=Object.fromEntries(fields.map(k=>[k,raw[k]]));
   for(const k of fields.filter(k=>!["date","side"].includes(k))) {
@@ -232,13 +317,21 @@ export function validate(db, kind, raw) {
 }
 
 export function mutate(db, kind, method, id, raw) {
+  const table = kind === "cash-accounts" ? "cash_accounts" : kind;
   return db.transaction(()=>{
-    if(id!==null&&!db.query(`SELECT id FROM ${kind} WHERE id=?`).get(id)) throw new Error("항목을 찾을 수 없습니다. 다시 불러오세요.");
-    if(method==="DELETE") db.query(`DELETE FROM ${kind} WHERE id=?`).run(id);
+    const existing = id!==null ? db.query(`SELECT * FROM ${table} WHERE id=?`).get(id) : null;
+    if(id!==null&&!existing) throw new Error("항목을 찾을 수 없습니다. 다시 불러오세요.");
+    if(method==="DELETE") db.query(`DELETE FROM ${table} WHERE id=?`).run(id);
     else {
-      const row=validate(db,kind,raw), keys=Object.keys(row);
-      if(method==="POST") db.query(`INSERT INTO ${kind}(${keys.join(",")}) VALUES(${keys.map(()=>"?").join(",")})`).run(...Object.values(row));
-      else db.query(`UPDATE ${kind} SET ${keys.map(k=>`${k}=?`).join(",")} WHERE id=?`).run(...Object.values(row),id);
+      const row=validate(db,kind,raw);
+      if (kind === "cash-accounts") {
+        const keepApi = method === "PUT" && existing?.source === "api" && row.category === "broker_cash";
+        row.source = keepApi ? "api" : "manual";
+        row.externalKey = keepApi ? existing.externalKey : null;
+      }
+      const keys=Object.keys(row);
+      if(method==="POST") db.query(`INSERT INTO ${table}(${keys.join(",")}) VALUES(${keys.map(()=>"?").join(",")})`).run(...Object.values(row));
+      else db.query(`UPDATE ${table} SET ${keys.map(k=>`${k}=?`).join(",")} WHERE id=?`).run(...Object.values(row),id);
     }
     if(kind==="trades") positions(all(db,"trades"));
     return {ok:true};
@@ -291,13 +384,14 @@ export function importCsv(db,csv) {
   })();
 }
 
-export function syncBrokerHoldings(db, { brokerName, accountName, items, asOf, syncedAt, usdRate }) {
+export function syncBrokerHoldings(db, { brokerName, accountName, items, cashItems = [], asOf, syncedAt, usdRate }) {
   return db.transaction(() => {
     const meta = getMeta(db);
     const prevAsOf = meta.asOf;
     const effectiveAsOf = asOf && asOf >= START ? asOf : AS_OF;
     if (meta.dataMode === "fake") {
       for (const table of ["trades", "dividends", "daily_prices", "fx_rates", "instruments", "accounts"]) db.run(`DELETE FROM ${table}`);
+      db.run("DELETE FROM cash_accounts WHERE source = 'seed'");
       db.run("DELETE FROM sqlite_sequence WHERE name IN ('trades','dividends')");
     }
 
@@ -356,9 +450,29 @@ export function syncBrokerHoldings(db, { brokerName, accountName, items, asOf, s
       totalValueKrw += quantity * currentPrice * fxRate;
     }
 
+    let cashSyncedKrw = 0;
+    const upsertCashStmt = db.query(`INSERT INTO cash_accounts(institution, name, category, currency, principal, rate, interestType, taxType, source, externalKey, memo)
+      VALUES(?, ?, 'broker_cash', ?, ?, 0, 'simple', 'normal', 'api', ?, 'API 자동 동기화')
+      ON CONFLICT(externalKey) DO UPDATE SET institution=excluded.institution, name=excluded.name, currency=excluded.currency, principal=excluded.principal, source='api'`);
+    const delCashStmt = db.query("DELETE FROM cash_accounts WHERE externalKey=?");
+    const usdFx = db.query("SELECT rate FROM fx_rates WHERE currency='USD' ORDER BY date DESC LIMIT 1").get()?.rate || 1430;
+    for (const c of cashItems) {
+      const externalKey = String(c.externalKey || "").trim();
+      const balance = Number(c.balance);
+      const currency = c.currency === "USD" ? "USD" : "KRW";
+      if (!externalKey || !Number.isFinite(balance) || balance < 0) continue;
+      if (balance === 0) {
+        delCashStmt.run(externalKey);
+        continue;
+      }
+      const cashName = String(c.name || `${accountName} 예수금`).trim();
+      upsertCashStmt.run(brokerName, cashName, currency, balance, externalKey);
+      cashSyncedKrw += balance * (currency === "USD" ? usdFx : 1);
+    }
+
     setMeta(db, { dataMode: "live", asOf: effectiveAsOf, syncedAt: syncedAt || new Date().toISOString() });
     positions(all(db, "trades"));
-    return { brokerName, accountName, syncedCount, totalValueKrw, asOf: effectiveAsOf, syncedAt };
+    return { brokerName, accountName, syncedCount, totalValueKrw, cashSyncedKrw, asOf: effectiveAsOf, syncedAt };
   })();
 }
 

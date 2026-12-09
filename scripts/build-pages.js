@@ -15,6 +15,7 @@ const accounts = db.query("SELECT * FROM accounts ORDER BY id").all();
 const instruments = db.query("SELECT * FROM instruments ORDER BY id").all();
 const trades = db.query("SELECT * FROM trades ORDER BY id").all();
 const dividends = db.query("SELECT * FROM dividends ORDER BY id").all();
+const cashAccounts = db.query("SELECT * FROM cash_accounts ORDER BY id").all();
 const fxRows = db.query("SELECT date, rate FROM fx_rates WHERE currency='USD' ORDER BY date").all();
 const dates = fxRows.map(r => r.date);
 const fxUsd = fxRows.map(r => r.rate);
@@ -31,6 +32,7 @@ writeFileSync(join(out, "demo-seed.json"), JSON.stringify({
   instruments,
   trades,
   dividends,
+  cashAccounts,
   dates,
   fxUsd,
   prices,

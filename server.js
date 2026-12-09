@@ -2,6 +2,7 @@ import { openDb, state, mutate, previewCsv, importCsv, seed, setAutoSyncMinutes,
 import { createSettings } from "./brokers.js";
 const assets = {
   "/": "public/index.html", "/app.js": "public/app.js", "/style.css": "public/style.css",
+  "/calculations.js": "calculations.js",
   "/samples/kiwoom.csv": "samples/kiwoom.csv",
   "/samples/korea-investment.csv": "samples/korea-investment.csv",
   "/samples/nh.csv": "samples/nh.csv"
@@ -40,7 +41,7 @@ export function createHandler(db, settings) {
           const {csv}=await req.json();
           result=url.pathname.endsWith("preview")?previewCsv(db,csv):importCsv(db,csv);
         } else {
-          const match=url.pathname.match(/^\/api\/(trades|dividends)(?:\/(\d+))?$/);
+          const match=url.pathname.match(/^\/api\/(trades|dividends|cash-accounts)(?:\/(\d+))?$/);
           if(!match||!["POST","PUT","DELETE"].includes(req.method)||(req.method==="POST"&&match[2])||(req.method!=="POST"&&!match[2])) return Response.json({error:"경로를 찾을 수 없습니다."},{status:404});
           result=mutate(db,match[1],req.method,match[2]?Number(match[2]):null,req.method==="DELETE"?null:await req.json());
         }

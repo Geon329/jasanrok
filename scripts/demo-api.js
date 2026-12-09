@@ -1,4 +1,4 @@
-import { positions, valuePositions, totals, parseCsv } from "./calculations.js";
+import { positions, valuePositions, totals, parseCsv, valueCashAccounts, cashTotals } from "./calculations.js";
 
 const STORAGE_KEY = "jasanrok-demo-ledger-v1";
 const FIELD_LABELS = { accountId: "계좌", instrumentId: "종목", quantity: "수량", price: "단가", fee: "수수료", fxRate: "환율", gross: "세전 금액", tax: "세금" };
@@ -10,13 +10,22 @@ let ledger = null;
 function loadLedger() {
   try {
     const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
-    if (saved && Array.isArray(saved.trades) && Array.isArray(saved.dividends)) return saved;
+    if (saved && Array.isArray(saved.trades) && Array.isArray(saved.dividends)) {
+      if (!Array.isArray(saved.cashAccounts)) {
+        saved.cashAccounts = structuredClone(seedData.cashAccounts || []);
+        saved.nextCashId = Math.max(0, ...saved.cashAccounts.map(c => c.id)) + 1;
+      }
+      return saved;
+    }
   } catch {}
+  const initialCash = structuredClone(seedData.cashAccounts || []);
   return {
     trades: structuredClone(seedData.trades),
     dividends: structuredClone(seedData.dividends),
+    cashAccounts: initialCash,
     nextTradeId: Math.max(0, ...seedData.trades.map(t => t.id)) + 1,
-    nextDividendId: Math.max(0, ...seedData.dividends.map(d => d.id)) + 1
+    nextDividendId: Math.max(0, ...seedData.dividends.map(d => d.id)) + 1,
+    nextCashId: Math.max(0, ...initialCash.map(c => c.id)) + 1
   };
 }
 
@@ -65,13 +74,63 @@ function computeState() {
     return { ...h, faceValue: i.faceValue, couponRate: i.couponRate, maturityDate: i.maturityDate, nextCouponDate: schedule[0]?.date, schedule };
   });
 
+  const cashAccounts = ledger.cashAccounts || [];
+  const cashHoldings = valueCashAccounts(cashAccounts, asOf, lastFx);
+  const banking = cashTotals(cashHoldings, summary.valueKrw);
+
   return {
-    asOf, dataMode: "fake", syncedAt: null, autoSyncMinutes: 0, autoTradeSync: false, tradeSyncDays: 30, tradeSyncedAt: null, autoDividendSync: false, dividendSyncDays: 365, dividendSyncedAt: null, connectedBrokers: 0, accounts, instruments, trades, dividends, holdings, summary, trend, bonds, apiExecutions: [],
+    asOf, dataMode: "fake", syncedAt: null, autoSyncMinutes: 0, autoTradeSync: false, tradeSyncDays: 30, tradeSyncedAt: null, autoDividendSync: false, dividendSyncDays: 365, dividendSyncedAt: null, connectedBrokers: 0, accounts, instruments, trades, dividends, holdings, summary, trend, bonds, apiExecutions: [], cashAccounts, cashHoldings, banking,
     fxRates: [{ currency: "USD", date: asOf, rate: fxUsd[lastIdx] }]
   };
 }
 
+function isValidIsoDate(s) {
+  return typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s) && Number.isFinite(Date.parse(s)) && new Date(`${s}T00:00:00Z`).toISOString().slice(0, 10) === s && s >= "2000-01-01" && s <= "2099-12-31";
+}
+
+function validateCashRecord(raw) {
+  if (!raw || typeof raw !== "object") throw new Error("입력값을 확인하세요.");
+  const institution = String(raw.institution ?? "").trim();
+  const name = String(raw.name ?? "").trim();
+  if (!institution || institution.length > 60) throw new Error("금융기관 이름을 입력하세요 (최대 60자).");
+  if (!name || name.length > 80) throw new Error("계좌 또는 상품명을 입력하세요 (최대 80자).");
+  const category = String(raw.category ?? "");
+  if (!["checking", "deposit", "installment", "broker_cash"].includes(category)) throw new Error("계좌 구분을 선택하세요.");
+  const currency = String(raw.currency || "KRW");
+  if (!["KRW", "USD"].includes(currency)) throw new Error("통화는 KRW 또는 USD를 선택하세요.");
+  if (raw.principal === "" || raw.principal === null || raw.principal === undefined || !Number.isFinite(Number(raw.principal))) {
+    throw new Error("금액: 숫자를 입력하세요.");
+  }
+  const principal = Number(raw.principal);
+  if (["deposit", "installment"].includes(category)) {
+    if (principal <= 0 || principal > 1e14) throw new Error("예·적금 원금(또는 월 납입액)은 0보다 커야 합니다.");
+  } else if (principal < 0 || principal > 1e14) {
+    throw new Error("잔액은 0 이상이어야 합니다.");
+  }
+  const rate = raw.rate === "" || raw.rate === null || raw.rate === undefined ? 0 : Number(raw.rate);
+  if (!Number.isFinite(rate) || rate < 0 || rate > 100) throw new Error("연 금리는 0 ~ 100 사이 숫자로 입력하세요.");
+  const interestType = raw.interestType || "simple";
+  if (!["simple", "compound"].includes(interestType)) throw new Error("이자 방식을 선택하세요.");
+  const taxType = raw.taxType || "normal";
+  if (!["normal", "preferential", "taxfree"].includes(taxType)) throw new Error("과세 구분을 선택하세요.");
+  let startDate = null, maturityDate = null, paymentDay = null;
+  if (category === "deposit" || category === "installment") {
+    startDate = String(raw.startDate ?? "").trim();
+    maturityDate = String(raw.maturityDate ?? "").trim();
+    if (!isValidIsoDate(startDate)) throw new Error("가입일은 유효한 날짜(YYYY-MM-DD)여야 합니다.");
+    if (!isValidIsoDate(maturityDate) || maturityDate <= startDate) throw new Error("만기일은 가입일 이후의 유효한 날짜여야 합니다.");
+    if (category === "installment") {
+      const pRaw = raw.paymentDay === "" || raw.paymentDay === null || raw.paymentDay === undefined ? Number(startDate.slice(8, 10)) : Number(raw.paymentDay);
+      if (!Number.isInteger(pRaw) || pRaw < 1 || pRaw > 31) throw new Error("매월 납입일은 1 ~ 31 사이 정수여야 합니다.");
+      paymentDay = pRaw;
+    }
+  }
+  const memo = String(raw.memo ?? "").trim().slice(0, 200);
+  return { institution, name, category, currency, principal, rate, interestType, taxType, startDate, maturityDate, paymentDay, memo };
+}
+
 function validateRecord(kind, raw) {
+  if (kind === "cash-accounts") return validateCashRecord(raw);
   const { start, asOf, accounts, instruments } = seedData;
   const fields = kind === "trades" ? ["accountId", "instrumentId", "date", "side", "quantity", "price", "fee", "fxRate"] : ["accountId", "instrumentId", "date", "gross", "tax", "fxRate"];
   const r = Object.fromEntries(fields.map(k => [k, raw[k]]));
@@ -166,26 +225,31 @@ async function demoApi(path, options = {}) {
     return { ok: true, imported: preview.rows.length, duplicates: preview.duplicates };
   }
 
-  const match = path.match(/^(trades|dividends)(?:\/(\d+))?$/);
+  const match = path.match(/^(trades|dividends|cash-accounts)(?:\/(\d+))?$/);
   if (match) {
     const kind = match[1];
+    const storeKey = kind === "cash-accounts" ? "cashAccounts" : kind;
+    const idKey = kind === "trades" ? "nextTradeId" : kind === "dividends" ? "nextDividendId" : "nextCashId";
     const id = match[2] ? Number(match[2]) : null;
-    const list = [...ledger[kind]];
+    const list = [...(ledger[storeKey] || [])];
     if (method === "DELETE") {
       const idx = list.findIndex(item => item.id === id);
       if (idx < 0) throw new Error("항목을 찾을 수 없습니다. 다시 불러오세요.");
       list.splice(idx, 1);
       if (kind === "trades") positions(list);
-      ledger[kind] = list;
+      ledger[storeKey] = list;
       saveLedger();
       return { ok: true };
     }
     const row = validateRecord(kind, body);
+    if (kind === "cash-accounts") {
+      row.source = "manual";
+      row.externalKey = null;
+    }
     if (method === "POST") {
-      const idKey = kind === "trades" ? "nextTradeId" : "nextDividendId";
       list.push({ id: ledger[idKey], ...row });
       if (kind === "trades") positions(list);
-      ledger[kind] = list;
+      ledger[storeKey] = list;
       ledger[idKey] += 1;
       saveLedger();
       return { ok: true };
@@ -195,7 +259,7 @@ async function demoApi(path, options = {}) {
       if (idx < 0) throw new Error("항목을 찾을 수 없습니다. 다시 불러오세요.");
       list[idx] = { id, ...row };
       if (kind === "trades") positions(list);
-      ledger[kind] = list;
+      ledger[storeKey] = list;
       saveLedger();
       return { ok: true };
     }

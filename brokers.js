@@ -200,6 +200,13 @@ export function tossExchangeRateRequest(token) {
     init: { method: "GET", headers: { Authorization: `Bearer ${token}` } }
   };
 }
+export function tossBuyingPowerRequest(token, accountSeq, currency = "KRW") {
+  const query = new URLSearchParams({ currency });
+  return {
+    url: `${BASE.toss.real}/api/v1/buying-power?${query}`,
+    init: { method: "GET", headers: { Authorization: `Bearer ${token}`, "X-Tossinvest-Account": String(accountSeq) } }
+  };
+}
 
 // 4사 기간별 매수/매도 체결내역 조회 (조회 전용)
 export function kisExecutionsRequest(environment, creds, token, startYmd, endYmd, fk100 = "", nk100 = "", trCont = "") {
@@ -495,6 +502,7 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
         try {
           const accessToken = await token(id, row.environment, creds, steps);
           const items = [];
+          const cashItems = [];
           let accountLabel = `API ${ENVIRONMENTS[row.environment]}`;
           let syncedUsdRate = null;
 
@@ -505,6 +513,18 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
               const { response, body, text } = await call(kisBalanceRequest(row.environment, creds, accessToken, fk, nk, trCont), "주식잔고조회");
               if (response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
               if (!response.ok || body?.rt_cd !== "0") throw new BrokerError(`주식잔고조회 실패 · ${describe(response.status, body, text)}`);
+              if (page === 0) {
+                const sum = Array.isArray(body.output2) ? body.output2[0] : body.output2;
+                const rawCash = [sum?.prvs_rcdl_excc_amt, sum?.dnca_tot_amt].find(v => v !== undefined && v !== null && String(v).trim() !== "" && Number.isFinite(Number(v)));
+                if (rawCash !== undefined) {
+                  cashItems.push({
+                    externalKey: `kis:KRW:${maskAccount(creds.cano, creds.productCode)}`,
+                    name: `원화 예수금 (${accountLabel})`,
+                    currency: "KRW",
+                    balance: Math.max(0, Number(rawCash))
+                  });
+                }
+              }
               for (const r of (Array.isArray(body.output1) ? body.output1 : [])) {
                 const qty = Number(r.hldg_qty);
                 if (qty > 0) {
@@ -530,6 +550,20 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
             if (response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
             if (!response.ok || (body?.return_code !== undefined && body.return_code !== 0)) {
               throw new BrokerError(`계좌평가잔고조회 실패 · ${describe(response.status, body, text)}`);
+            }
+            const explicitCash = [body?.d2_entra, body?.entr, body?.dnca_tot_amt].find(v => v !== undefined && v !== null && String(v).trim() !== "" && Number.isFinite(Number(v)));
+            let krwCash = explicitCash !== undefined ? Number(explicitCash) : null;
+            if (krwCash === null && body?.prsm_dpst_aset_amt !== undefined && body?.tot_evlt_amt !== undefined) {
+              const diff = Number(body.prsm_dpst_aset_amt) - Number(body.tot_evlt_amt);
+              if (Number.isFinite(diff)) krwCash = Math.max(0, diff);
+            }
+            if (krwCash !== null && Number.isFinite(krwCash)) {
+              cashItems.push({
+                externalKey: `kiwoom:KRW:${row.environment}`,
+                name: `원화 예수금 (${accountLabel})`,
+                currency: "KRW",
+                balance: Math.max(0, krwCash)
+              });
             }
             const list = Array.isArray(body?.acnt_evlt_remn_indv_tot) ? body.acnt_evlt_remn_indv_tot : [];
             for (const r of list) {
@@ -563,6 +597,16 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
             }
             const maskedNh = chosen.acct_no.length >= 4 ? `****${chosen.acct_no.slice(-4)}` : "API";
             accountLabel = `API ${ENVIRONMENTS[row.environment]} (${maskedNh})`;
+            const out0 = Array.isArray(balRes.body?.Output_0) ? balRes.body.Output_0[0] : balRes.body?.Output_0;
+            const rawNhCash = [out0?.dnca_tot_amt, out0?.d2_dps, out0?.dps, out0?.dnca, out0?.tot_dps_amt].find(v => v !== undefined && v !== null && String(v).trim() !== "" && Number.isFinite(Number(v)));
+            if (rawNhCash !== undefined) {
+              cashItems.push({
+                externalKey: `nh:KRW:${maskedNh}`,
+                name: `원화 예수금 (${accountLabel})`,
+                currency: "KRW",
+                balance: Math.max(0, Number(rawNhCash))
+              });
+            }
             for (const r of balRes.body.Output_1) {
               const qty = Number(r.hld_qty ?? r.bal_qty);
               if (qty > 0) {
@@ -607,6 +651,22 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
             }
             const maskedToss = chosen.accountNo ? `****${String(chosen.accountNo).slice(-4)}` : "API";
             accountLabel = `API 실전 (${maskedToss})`;
+            for (const cur of ["KRW", "USD"]) {
+              try {
+                const bpRes = await call(tossBuyingPowerRequest(accessToken, chosen.accountSeq, cur), "매수가능금액 조회");
+                if (bpRes.response.ok) {
+                  const rawBp = [bpRes.body?.result?.cashBuyingPower, bpRes.body?.result?.deposit, bpRes.body?.result?.amount].find(v => v !== undefined && v !== null && String(v).trim() !== "" && Number.isFinite(Number(v)));
+                  if (rawBp !== undefined) {
+                    cashItems.push({
+                      externalKey: `toss:${cur}:${maskedToss}`,
+                      name: `${cur === "USD" ? "외화 예수금" : "원화 예수금"} (${accountLabel})`,
+                      currency: cur,
+                      balance: Math.max(0, Number(rawBp))
+                    });
+                  }
+                }
+              } catch {}
+            }
             for (const r of rawItems) {
               const qty = Number(r.quantity);
               if (qty > 0) {
@@ -631,6 +691,7 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
             brokerName: broker.name === "NH투자증권 나무" ? "NH 나무" : broker.name,
             accountName: accountLabel,
             items,
+            cashItems,
             asOf: kstDate,
             syncedAt: stamp(),
             usdRate: syncedUsdRate
@@ -671,7 +732,7 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
               totalDividendsInserted += dividendsInserted;
             } catch {}
           }
-          results.push({ broker: r.broker, name, ok: true, syncedCount: res.sync.syncedCount, totalValueKrw: res.sync.totalValueKrw, tradesInserted, dividendsInserted });
+          results.push({ broker: r.broker, name, ok: true, syncedCount: res.sync.syncedCount, totalValueKrw: res.sync.totalValueKrw, cashSyncedKrw: res.sync.cashSyncedKrw || 0, tradesInserted, dividendsInserted });
         } catch (e) {
           results.push({ broker: r.broker, name, ok: false, error: e.message });
         }

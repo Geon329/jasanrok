@@ -458,4 +458,87 @@ describe("설정 API", () => {
     expect(st.dividends).toHaveLength(3);
     expect(st.summary.dividendNetKrw).toBe(35560);
   });
+
+  test("4사 잔고 동기화 시 예수금 자동 수집, 수동 예·적금 보존, 0원 정리 및 초기화 복원", async () => {
+    let kiwoomCash = "300000";
+    ctx = setup((url, init) => {
+      if (url.includes("koreainvestment.com") && url.includes("/oauth2/tokenP")) {
+        return json({ access_token: TOKEN, token_type: "Bearer", expires_in: 86400, access_token_token_expired: "2026-12-08 17:00:00" });
+      }
+      if (url.includes("koreainvestment.com") && url.includes("inquire-balance")) {
+        return json({ rt_cd: "0", msg_cd: "KIOK0510", msg1: "ok", output1: [{ pdno: "005930", prdt_name: "삼성전자", hldg_qty: "10", pchs_avg_pric: "60000", prpr: "65000" }], output2: [{ dnca_tot_amt: "500000", tot_evlu_amt: "650000" }] });
+      }
+      if (url.includes("kiwoom.com") && url.includes("/oauth2/token")) {
+        return json({ return_code: 0, token: "kw_tok", expires_dt: "20261208170000" });
+      }
+      if (url.includes("kiwoom.com") && url.includes("/api/dostk/acnt")) {
+        return json({ return_code: 0, d2_entra: kiwoomCash, acnt_evlt_remn_indv_tot: [{ stk_cd: "A035420", stk_nm: "NAVER", rmnd_qty: "5", pur_pric: "200000", cur_prc: "220000" }] });
+      }
+      if (url.includes("nhplug.com") && url.includes("/oauth2/token")) {
+        return json({ access_token: "nh_tok", expires_in: 86400 });
+      }
+      if (url.includes("nhplug.com") && url.includes("/n2/acctinfo")) {
+        return json({ rsp_cd: "00000", Output_0: [{ acct_no: "8800123401", acct_type: "01" }] });
+      }
+      if (url.includes("nhplug.com") && url.includes("/krstock/inquiry/v1/balance")) {
+        return json({ rsp_cd: "00000", Output_0: [{ dnca_tot_amt: "250000" }], Output_1: [{ isu_no: "069500", isu_nm: "KODEX 200", hld_qty: "10", avr_buy_prc: "35000", cur_prc: "38000" }] });
+      }
+      if (url === "https://openapi.tossinvest.com/oauth2/token") {
+        return json({ access_token: "toss_tok_cash", token_type: "Bearer", expires_in: 86400 });
+      }
+      if (url === "https://openapi.tossinvest.com/api/v1/accounts") {
+        return json({ result: [{ accountNo: "12345678901", accountSeq: 7, accountType: "BROKERAGE" }] });
+      }
+      if (url === "https://openapi.tossinvest.com/api/v1/holdings") {
+        return json({ result: { items: [{ symbol: "005930", name: "삼성전자", marketCountry: "KR", currency: "KRW", quantity: "1", lastPrice: "70000", averagePurchasePrice: "65000" }] } });
+      }
+      if (url === "https://openapi.tossinvest.com/api/v1/exchange-rate") {
+        return json({ result: { baseCurrency: "USD", quoteCurrency: "KRW", rate: "1400" } });
+      }
+      if (url.startsWith("https://openapi.tossinvest.com/api/v1/buying-power")) {
+        const cur = new URL(url).searchParams.get("currency");
+        return json({ result: { currency: cur, cashBuyingPower: cur === "USD" ? "100" : "200000" } });
+      }
+      return json({ error: `unexpected ${url}` }, 404);
+    });
+
+    // 수동 은행 적금 먼저 추가 (live 전환 후에도 유지되어야 함)
+    const manualRes = await ctx.send("/api/cash-accounts", "POST", {
+      institution: "국민은행", name: "수동 정기예금", category: "deposit", currency: "KRW",
+      principal: 5000000, rate: 3.5, interestType: "simple", taxType: "normal",
+      startDate: "2026-01-01", maturityDate: "2027-01-01"
+    });
+    expect(manualRes.status).toBe(200);
+
+    await ctx.send("/api/settings/kis/test", "POST", kisInput);
+    await ctx.send("/api/settings/kiwoom/test", "POST", { environment: "real", appKey: KEY, appSecret: SECRET });
+    await ctx.send("/api/settings/nh/test", "POST", { environment: "real", appKey: KEY, appSecret: SECRET });
+    await ctx.send("/api/settings/toss/test", "POST", { environment: "real", appKey: KEY, appSecret: SECRET });
+
+    const syncAll = await ctx.send("/api/settings/sync-all", "POST", {});
+    expect(syncAll.status).toBe(200);
+
+    let st = (await ctx.send("/api/state")).body;
+    expect(st.dataMode).toBe("live");
+    // 가짜 seed 은행계좌는 지워지고 수동 1건 + API 5건(KIS KRW, 키움 KRW, NH KRW, 토스 KRW+USD) = 6건
+    expect(st.cashHoldings).toHaveLength(6);
+    expect(st.cashHoldings.some(c => c.name === "수동 정기예금" && c.source === "manual")).toBe(true);
+    // API 예수금: 500,000 + 300,000 + 250,000 + 200,000 + (100 * 1400) = 1,390,000원
+    expect(st.banking.brokerCashKrw).toBe(1390000);
+    expect(st.banking.depositKrw).toBe(5000000);
+    expect(st.banking.totalBalanceKrw).toBe(6390000);
+
+    // 키움 예수금이 0원이 되면 해당 API 예수금 행 자동 정리
+    kiwoomCash = "0";
+    await ctx.send("/api/settings/kiwoom/sync", "POST", {});
+    st = (await ctx.send("/api/state")).body;
+    expect(st.cashHoldings).toHaveLength(5);
+    expect(st.banking.brokerCashKrw).toBe(1090000);
+
+    // 가짜 데이터 초기화 시 시드 6건으로 복원
+    await ctx.send("/api/reset", "POST", { confirm: "RESET_FAKE_DATA" });
+    st = (await ctx.send("/api/state")).body;
+    expect(st.dataMode).toBe("fake");
+    expect(st.cashHoldings).toHaveLength(6);
+  });
 });

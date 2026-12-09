@@ -1,5 +1,5 @@
 import { test, expect, describe, beforeAll, afterAll } from "bun:test";
-import { positions, valuePositions, totals, parseCsv } from "../calculations.js";
+import { positions, valuePositions, totals, parseCsv, calculateSavingsPreview, valueCashAccounts, cashTotals } from "../calculations.js";
 import { openDb, state, validate, mutate, importCsv, previewCsv, seed, AS_OF } from "../db.js";
 
 const trade=(id,side,quantity,price,fee=0,fxRate=1)=>({id,accountId:1,instrumentId:1,date:`2026-01-${String(id).padStart(2,"0")}`,side,quantity,price,fee,fxRate});
@@ -102,5 +102,85 @@ describe("SQLite 원장과 가져오기",()=>{
   test("가짜 데이터 초기화는 재현 가능",()=>{
     seed(db);const before=state(db).summary;seed(db);expect(state(db).summary).toEqual(before);
     expect(db.query("SELECT count(*) n FROM trades").get().n).toBe(32);
+    expect(state(db).cashHoldings).toHaveLength(6);
+  });
+});
+
+describe("현금 · 예·적금 계산 및 SQLite 원장", () => {
+  test("정기예금 12개월 단리/월복리 및 과세 구분별 세후이자", () => {
+    const base = { category: "deposit", currency: "KRW", principal: 30000000, rate: 3.45, interestType: "simple", taxType: "normal", startDate: "2026-03-15", maturityDate: "2027-03-15" };
+    const normal = calculateSavingsPreview(base, "2026-12-07");
+    expect(normal.maturityInterestGrossKrw).toBeCloseTo(1035000, 5);
+    expect(normal.maturityInterestNetKrw).toBeCloseTo(875610, 5);
+    expect(normal.maturityTotalNetKrw).toBeCloseTo(30875610, 5);
+    expect(normal.elapsedDays).toBe(267);
+    expect(normal.totalDays).toBe(365);
+    expect(normal.accruedNetKrw).toBeCloseTo(875610 * (267 / 365), 2);
+
+    const pref = calculateSavingsPreview({ ...base, taxType: "preferential" }, "2026-12-07");
+    expect(pref.maturityInterestNetKrw).toBeCloseTo(936675, 5);
+
+    const taxfree = calculateSavingsPreview({ ...base, taxType: "taxfree" }, "2026-12-07");
+    expect(taxfree.maturityInterestNetKrw).toBeCloseTo(1035000, 5);
+
+    const comp = calculateSavingsPreview({ ...base, interestType: "compound" }, "2026-12-07");
+    expect(comp.maturityInterestGrossKrw).toBeCloseTo(30000000 * (Math.pow(1 + 0.0345 / 12, 12) - 1), 2);
+  });
+
+  test("정기적금 12개월 정액적립식 납입 회차·만기 세후이자 계산", () => {
+    const item = { category: "installment", currency: "KRW", principal: 1000000, rate: 3.8, interestType: "simple", taxType: "normal", startDate: "2026-04-10", maturityDate: "2027-04-10", paymentDay: 10 };
+    const res = calculateSavingsPreview(item, "2026-12-07");
+    expect(res.totalInstallments).toBe(12);
+    expect(res.paidCount).toBe(8);
+    expect(res.balanceKrw).toBe(8000000);
+    expect(res.nextPaymentDate).toBe("2026-12-10");
+    expect(res.maturityPrincipalKrw).toBe(12000000);
+    expect(res.maturityInterestGrossKrw).toBeCloseTo(247000, 5);
+    expect(res.maturityInterestNetKrw).toBeCloseTo(208962, 5);
+    expect(res.maturityTotalNetKrw).toBeCloseTo(12208962, 5);
+  });
+
+  test("외화 예수금 환산 및 총자산(netWorthKrw) 합산", () => {
+    const valued = valueCashAccounts([
+      { id: 1, institution: "토스뱅크", name: "파킹", category: "checking", currency: "KRW", principal: 5000000, rate: 2, interestType: "simple", taxType: "normal" },
+      { id: 2, institution: "한국투자증권", name: "USD 예수금", category: "broker_cash", currency: "USD", principal: 1000, rate: 0, interestType: "simple", taxType: "normal" }
+    ], "2026-12-07", new Map([["USD", 1400]]));
+    const b = cashTotals(valued, 10000000);
+    expect(b.checkingKrw).toBe(5000000);
+    expect(b.brokerCashKrw).toBe(1400000);
+    expect(b.totalBalanceKrw).toBe(6400000);
+    expect(b.netWorthKrw).toBe(16400000);
+  });
+
+  test("SQLite cash-accounts CRUD, 만기일 검증 및 초기화 재현성", () => {
+    const db = openDb(":memory:");
+    const before = state(db).banking.totalBalanceKrw;
+    expect(() => mutate(db, "cash-accounts", "POST", null, {
+      institution: "우리은행", name: "잘못된 예금", category: "deposit", currency: "KRW",
+      principal: 1000000, rate: 3.5, interestType: "simple", taxType: "normal",
+      startDate: "2026-12-01", maturityDate: "2026-11-01"
+    })).toThrow("만기일");
+
+    mutate(db, "cash-accounts", "POST", null, {
+      institution: "케이뱅크", name: "코드K 정기예금", category: "deposit", currency: "KRW",
+      principal: 10000000, rate: 3.5, interestType: "simple", taxType: "normal",
+      startDate: "2026-06-01", maturityDate: "2027-06-01"
+    });
+    const addedId = db.query("SELECT max(id) id FROM cash_accounts").get().id;
+    expect(state(db).banking.totalBalanceKrw).toBeCloseTo(before + 10000000, 5);
+
+    mutate(db, "cash-accounts", "PUT", addedId, {
+      institution: "케이뱅크", name: "코드K 정기예금", category: "deposit", currency: "KRW",
+      principal: 15000000, rate: 3.5, interestType: "simple", taxType: "normal",
+      startDate: "2026-06-01", maturityDate: "2027-06-01"
+    });
+    expect(state(db).banking.totalBalanceKrw).toBeCloseTo(before + 15000000, 5);
+
+    mutate(db, "cash-accounts", "DELETE", addedId, null);
+    expect(state(db).banking.totalBalanceKrw).toBeCloseTo(before, 5);
+
+    seed(db);
+    expect(state(db).cashHoldings).toHaveLength(6);
+    db.close();
   });
 });

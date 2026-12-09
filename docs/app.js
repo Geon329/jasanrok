@@ -1,3 +1,5 @@
+import { calculateSavingsPreview, addMonthsClamped, TAX_RATES } from "./calculations.js";
+
 const $ = s => document.querySelector(s);
 const $$ = s => document.querySelectorAll(s);
 const html = v => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -8,7 +10,7 @@ const tone = v => v < 0 ? "loss" : v > 0 ? "profit" : "";
 const money = (v, currency) => currency === "KRW" ? num(v) : `$${num(v, 2)}`;
 const dateText = d => d.replaceAll("-", ".");
 
-const assetClassOrder = ["국내ETF", "해외ETF", "국내주식", "해외주식", "채권"];
+const assetClassOrder = ["국내ETF", "해외ETF", "국내주식", "해외주식", "채권", "현금·예적금"];
 const assetColorVar = name => {
   const idx = assetClassOrder.indexOf(name);
   return `var(--chart-${idx >= 0 ? idx + 1 : 1})`;
@@ -16,6 +18,7 @@ const assetColorVar = name => {
 
 const paths = {
   dashboard: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
+  banking: '<rect x="3" y="6" width="18" height="13" rx="2.5"/><path d="M3 10.5h18M15.5 14.5h3"/>',
   trades: '<path d="M8 3 4 7l4 4M4 7h16M16 21l4-4-4-4M20 17H4"/>',
   trend: '<path d="M3 3v18h18M7 14l4-4 4 3 6-8"/>',
   dividends: '<rect x="3" y="5" width="18" height="15" rx="2"/><path d="M3 10h18M16 3v4M8 3v4M8 15h3"/>',
@@ -49,9 +52,11 @@ function syncThemeButtons() {
 }
 function toggleTheme() {
   const next = currentTheme() === "dark" ? "light" : "dark";
+  document.documentElement.classList.add("theme-switching");
   document.documentElement.dataset.theme = next;
   try { localStorage.setItem("jasanrok-theme", next); } catch {}
   syncThemeButtons();
+  requestAnimationFrame(() => requestAnimationFrame(() => document.documentElement.classList.remove("theme-switching")));
 }
 for (const btn of $$("[data-theme-toggle]")) btn.addEventListener("click", toggleTheme);
 syncThemeButtons();
@@ -59,6 +64,7 @@ syncThemeButtons();
 /* Routes & Top Floating Pill Navigation */
 const routes = {
   dashboard: "대시보드",
+  banking: "현금 · 예·적금",
   trend: "자산 트렌드",
   dividends: "배당",
   bonds: "채권",
@@ -68,6 +74,7 @@ const routes = {
 };
 const primaryNav = [
   { key: "dashboard", label: "대시보드", mobileLabel: "홈" },
+  { key: "banking", label: "예·적금", mobileLabel: "예적금" },
   { key: "trend", label: "트렌드", mobileLabel: "트렌드" },
   { key: "dividends", label: "배당", mobileLabel: "배당" },
   { key: "bonds", label: "채권", mobileLabel: "채권" },
@@ -93,7 +100,7 @@ if (mobileTabbar) {
 /* State */
 let settings = null, settingsError = "", settingsSeq = 0;
 const checkResults = {};
-let data, loading = false, syncingAll = false, syncingTrades = false, syncingDividends = false, autoSyncTimer = null, initialAutoSynced = false, route = "dashboard", lastRenderedRoute = "", range = "6M", trendMobileMetric = "value", allocationMode = "broker", holdingsSort = "default", dividendMode = "net", dividendYear = "2026", mobileFiltersOpen = false, preview = null, csvText = "";
+let data, loading = false, syncingAll = false, syncingTrades = false, syncingDividends = false, autoSyncTimer = null, initialAutoSynced = false, route = "dashboard", lastRenderedRoute = "", range = "6M", trendMobileMetric = "value", allocationMode = "broker", selectedAssetClass = null, holdingsSort = "default", dividendMode = "net", dividendYear = "2026", bankingFilter = "all", mobileFiltersOpen = false, preview = null, csvText = "";
 const filters = { broker: "", account: "", instrument: "", side: "", from: "", to: "" };
 const content = $("#content"), editor = $("#editor");
 const shortTime = value => {
@@ -253,7 +260,8 @@ function pageHead(title, subtitle, action = "") {
   return `<div class="page-head"><div><h1>${title}</h1><p>${subtitle}</p></div>${action}</div>`;
 }
 function addButton(kind) {
-  return `<button class="button primary" data-add="${kind}">${icon("plus")}${kind === "trades" ? "거래 추가" : "배당 추가"}</button>`;
+  const label = kind === "trades" ? "거래 추가" : kind === "dividends" ? "배당 추가" : "계좌 · 예적금 추가";
+  return `<button class="button primary" data-add="${kind}">${icon("plus")}${label}</button>`;
 }
 function table(headers, rows, label, cls = "", numFrom = 2) {
   return `<div class="table-scroll ${cls}" tabindex="0" role="region" aria-label="${label}"><table><thead><tr>${headers.map((h, n) => `<th scope="col"${n >= numFrom ? ' class="num"' : ""}>${h}</th>`).join("")}</tr></thead><tbody>${rows || `<tr><td colspan="${headers.length}"><div class="empty">조건에 맞는 항목이 없습니다.</div></td></tr>`}</tbody></table></div>`;
@@ -267,10 +275,11 @@ function render() {
   for (const a of $$("[data-route]")) a.setAttribute("aria-current", a.dataset.route === route ? "page" : "false");
 
   const s = data.summary;
+  const b = data.banking || { totalBalanceKrw: 0, liquidCashKrw: 0, savingsKrw: 0, accruedInterestNetKrw: 0, expectedInterestNetKrw: 0, maturityTotalNetKrw: 0, netWorthKrw: s.valueKrw };
   $("#totals").innerHTML =
-    `<div><span>매수</span><strong>${num(s.costKrw)}원</strong></div>` +
-    `<div><span>평가</span><strong>${num(s.valueKrw)}원</strong></div>` +
-    `<div><span>수익</span><strong class="${tone(s.unrealizedPnlKrw)}">${signed(s.unrealizedPnlKrw)}원</strong><span class="delta-pill ${tone(s.unrealizedPnlKrw)}">${signed(s.unrealizedReturnPct, 2)}%</span></div>`;
+    `<div><span>총자산</span><strong>${num(b.netWorthKrw)}원</strong></div>` +
+    `<div><span>증권 평가</span><strong>${num(s.valueKrw)}원</strong><span class="delta-pill ${tone(s.unrealizedPnlKrw)}">${signed(s.unrealizedReturnPct, 2)}%</span></div>` +
+    `<div><span>현금·예적금</span><strong>${num(b.totalBalanceKrw)}원</strong></div>`;
 
   const asOfChip = $("#asof-chip");
   if (asOfChip) {
@@ -290,7 +299,7 @@ function render() {
 
   const routeChanged = lastRenderedRoute !== route;
   lastRenderedRoute = route;
-  content.innerHTML = ({ dashboard, trades: tradePage, trend: trendPage, dividends: dividendPage, bonds: bondPage, import: importPage, settings: settingsPage }[route])();
+  content.innerHTML = ({ dashboard, banking: bankingPage, trades: tradePage, trend: trendPage, dividends: dividendPage, bonds: bondPage, import: importPage, settings: settingsPage }[route])();
   if (routeChanged) {
     content.classList.remove("page-enter");
     void content.offsetWidth;
@@ -303,16 +312,140 @@ window.addEventListener("hashchange", () => { if (data) { render(); window.scrol
 
 /* Dashboard */
 let dashboardClasses = [];
+let donutDefaultCenterHtml = "";
+
+function assetDetailPanelMarkup(className, animateEnter = false) {
+  const clsIndex = assetClassOrder.indexOf(className);
+  const colorVar = `var(--chart-${clsIndex >= 0 ? clsIndex + 1 : 1})`;
+  const netWorth = data.banking?.netWorthKrw ?? data.summary.valueKrw ?? 0;
+
+  if (className === "현금·예적금") {
+    const items = [...(data.cashHoldings || [])].sort((a, b) => b.balanceKrw - a.balanceKrw);
+    const totalValue = items.reduce((s, c) => s + c.balanceKrw, 0);
+    const pctOfTotal = netWorth ? (totalValue / netWorth) * 100 : 0;
+    const expectedNet = items.reduce((s, c) => s + ((c.category === "deposit" || c.category === "installment") ? c.maturityInterestNetKrw : c.annualInterestNetKrw), 0);
+
+    const rowsHtml = items.length ? items.map(c => {
+      const share = totalValue ? (c.balanceKrw / totalValue) * 100 : 0;
+      const isSavings = c.category === "deposit" || c.category === "installment";
+      const extraMeta = c.category === "installment"
+        ? ` · ${c.paidCount}/${c.totalInstallments}회`
+        : c.category === "deposit"
+          ? ` · 만기 ${dateText(c.maturityDate)}`
+          : "";
+      const subRight = isSavings
+        ? `<span class="asset-item-subval profit">만기 +${won(c.maturityInterestNetKrw)}</span>`
+        : c.annualInterestNetKrw > 0
+          ? `<span class="asset-item-subval profit">연 +${won(c.annualInterestNetKrw)}</span>`
+          : c.currency !== "KRW"
+            ? `<span class="asset-item-subval muted">${money(c.principal, c.currency)} ${c.currency}</span>`
+            : `<span class="asset-item-subval muted">비중 ${num(share, 1)}%</span>`;
+      return `<div class="asset-item-row">
+        <div class="asset-item-main">
+          <div class="asset-item-left">
+            <span class="asset-item-name">${html(c.name)}</span>
+            <span class="asset-item-sub">${html(c.institution)} · ${CASH_CATEGORY_LABELS[c.category]}${c.rate > 0 ? ` · 연 ${num(c.rate, 2)}%` : ""}${extraMeta}</span>
+          </div>
+          <div class="asset-item-right">
+            <span class="asset-item-val">${won(c.balanceKrw)}</span>
+            ${subRight}
+          </div>
+        </div>
+        <div class="asset-item-track"><div class="asset-item-fill" style="width:${Math.max(2, share)}%;background:${colorVar}"></div></div>
+      </div>`;
+    }).join("") : '<div class="empty">등록된 현금·예적금 계좌가 없습니다.</div>';
+
+    return `<section class="panel asset-detail-panel${animateEnter ? " is-entering" : ""}" id="asset-detail-panel" aria-label="${html(className)} 구성 품목">
+      <div class="asset-detail-head">
+        <div class="asset-detail-title">
+          <i class="asset-dot" style="background:${colorVar}"></i>
+          <h2>${html(className)} 구성 품목</h2>
+          <span class="count-chip">${items.length}계좌</span>
+        </div>
+        <button type="button" class="button quiet asset-detail-close" data-close-asset-detail aria-label="상세 품목 닫기" title="닫기">${icon("close")}</button>
+      </div>
+      <div class="asset-detail-summary">
+        <div><span>총 잔액</span><strong>${won(totalValue)} (${num(pctOfTotal, 1)}%)</strong></div>
+        <div><span>예상 세후이자</span><strong class="profit">+${won(expectedNet)}</strong></div>
+      </div>
+      <div class="asset-detail-list">${rowsHtml}</div>
+      <div class="asset-detail-foot">
+        <span class="small muted">자산군 내 비중 기준 정렬</span>
+        <a class="button quiet" href="#banking">예·적금 관리 →</a>
+      </div>
+    </section>`;
+  }
+
+  const items = data.holdings
+    .filter(h => instrument(h.instrumentId)?.assetClass === className)
+    .sort((a, b) => b.valueKrw - a.valueKrw);
+  const totalValue = items.reduce((s, h) => s + h.valueKrw, 0);
+  const totalCost = items.reduce((s, h) => s + h.costKrw, 0);
+  const totalPnl = items.reduce((s, h) => s + h.unrealizedPnlKrw, 0);
+  const returnPct = totalCost ? (totalPnl / totalCost) * 100 : 0;
+  const pctOfTotal = netWorth ? (totalValue / netWorth) * 100 : 0;
+
+  const rowsHtml = items.length ? items.map(h => {
+    const i = instrument(h.instrumentId);
+    const a = account(h.accountId);
+    const share = totalValue ? (h.valueKrw / totalValue) * 100 : 0;
+    const qtyText = i.assetClass === "채권" ? `${num(h.quantity)}좌` : `${num(h.quantity, h.quantity % 1 ? 2 : 0)}주`;
+    const avgText = i.currency === "KRW" ? `${num(h.averagePrice)}원` : `$${num(h.averagePrice, 2)}`;
+    const t = tone(h.unrealizedPnlKrw);
+    return `<div class="asset-item-row">
+      <div class="asset-item-main">
+        <div class="asset-item-left">
+          <span class="asset-item-name">${html(i.name)} <span class="muted small">${html(i.symbol)}</span></span>
+          <span class="asset-item-sub">${html(a.broker)} · ${qtyText} · 평단 ${avgText}</span>
+        </div>
+        <div class="asset-item-right">
+          <span class="asset-item-val">${won(h.valueKrw)}</span>
+          <span class="asset-item-subval ${t}">${signed(h.unrealizedPnlKrw)}원 (${signed(h.unrealizedReturnPct, 1)}%)</span>
+        </div>
+      </div>
+      <div class="asset-item-track"><div class="asset-item-fill" style="width:${Math.max(2, share)}%;background:${colorVar}"></div></div>
+    </div>`;
+  }).join("") : '<div class="empty">이 자산군에 보유 중인 품목이 없습니다.</div>';
+
+  return `<section class="panel asset-detail-panel${animateEnter ? " is-entering" : ""}" id="asset-detail-panel" aria-label="${html(className)} 구성 품목">
+    <div class="asset-detail-head">
+      <div class="asset-detail-title">
+        <i class="asset-dot" style="background:${colorVar}"></i>
+        <h2>${html(className)} 구성 품목</h2>
+        <span class="count-chip">${items.length}종목</span>
+      </div>
+      <button type="button" class="button quiet asset-detail-close" data-close-asset-detail aria-label="상세 품목 닫기" title="닫기">${icon("close")}</button>
+    </div>
+    <div class="asset-detail-summary">
+      <div><span>평가 합계</span><strong>${won(totalValue)} (${num(pctOfTotal, 1)}%)</strong></div>
+      <div><span>평가 손익</span><strong class="${tone(totalPnl)}">${signed(totalPnl)}원 (${signed(returnPct, 2)}%)</strong></div>
+    </div>
+    <div class="asset-detail-list">${rowsHtml}</div>
+    <div class="asset-detail-foot">
+      <span class="small muted">자산군 내 평가금 비중 순</span>
+      <a class="button quiet" href="${className === "채권" ? "#bonds" : "#trades"}">${className === "채권" ? "채권 일정 보기 →" : "거래내역 보기 →"}</a>
+    </div>
+  </section>`;
+}
+
 function dashboard() {
   const s = data.summary;
+  const b = data.banking || { totalBalanceKrw: 0, liquidCashKrw: 0, savingsKrw: 0, expectedInterestNetKrw: 0, netWorthKrw: s.valueKrw };
+  const cashList = data.cashHoldings || [];
+  const netWorth = b.netWorthKrw ?? s.valueKrw;
+
   dashboardClasses = assetClassOrder.map((name, index) => ({
     name,
     index,
-    value: data.holdings.filter(h => instrument(h.instrumentId).assetClass === name).reduce((sum, h) => sum + h.valueKrw, 0)
+    value: name === "현금·예적금"
+      ? b.totalBalanceKrw
+      : data.holdings.filter(h => instrument(h.instrumentId).assetClass === name).reduce((sum, h) => sum + h.valueKrw, 0)
   }));
+  if (selectedAssetClass && !assetClassOrder.includes(selectedAssetClass)) selectedAssetClass = null;
+
   let offset = 0;
   const arcs = dashboardClasses.map(c => {
-    const pct = s.valueKrw ? (c.value / s.valueKrw) * 100 : 0;
+    const pct = netWorth ? (c.value / netWorth) * 100 : 0;
     const gap = pct > 1.2 ? 0.8 : 0;
     const draw = Math.max(0, pct - gap);
     const circle = `<circle class="donut-arc" data-slice="${c.index}" cx="98" cy="98" r="74" fill="none" stroke="var(--chart-${c.index + 1})" stroke-width="22" pathLength="100" stroke-dasharray="${draw} ${100 - draw}" stroke-dashoffset="${-offset}" stroke-linecap="butt"/>`;
@@ -320,45 +453,62 @@ function dashboard() {
     return circle;
   }).join("");
 
-  const brokers = [...new Set(data.accounts.map(a => a.broker))].map((name, index) => ({
-    name,
-    index,
-    value: data.holdings.filter(h => account(h.accountId).broker === name).reduce((sum, h) => sum + h.valueKrw, 0)
-  }));
-  const allocationRows = allocationMode === "broker"
-    ? brokers
-    : data.accounts.map((a, index) => ({
+  const institutionNames = [...new Set([...data.accounts.map(a => a.broker), ...cashList.map(c => c.institution)])];
+  const institutions = institutionNames.map((name, index) => {
+    const secVal = data.holdings.filter(h => account(h.accountId).broker === name).reduce((sum, h) => sum + h.valueKrw, 0);
+    const cashVal = cashList.filter(c => c.institution === name).reduce((sum, c) => sum + c.balanceKrw, 0);
+    const names = [...new Set([
+      ...data.accounts.filter(a => a.broker === name).map(a => a.name),
+      ...cashList.filter(c => c.institution === name).map(c => c.name)
+    ])];
+    return { name, detail: names.join(" · "), index: index % 6, value: secVal + cashVal };
+  }).sort((x, y) => y.value - x.value);
+
+  const accountRows = [
+    ...data.accounts.map((a, index) => ({
       name: a.broker,
       detail: a.name,
-      index: index % 5,
+      index: index % 6,
       value: data.holdings.filter(h => h.accountId === a.id).reduce((sum, h) => sum + h.valueKrw, 0)
-    }));
+    })),
+    ...cashList.map((c, index) => ({
+      name: c.institution,
+      detail: c.name,
+      index: (data.accounts.length + index) % 6,
+      value: c.balanceKrw
+    }))
+  ].sort((x, y) => y.value - x.value);
+
+  const allocationRows = allocationMode === "broker" ? institutions : accountRows;
 
   const usdRate = data.fxRates.find(f => f.currency === "USD")?.rate || 1400;
 
   const syncTime = shortTime(data.syncedAt);
   const dashSub = data.dataMode === "live"
     ? `${dateText(data.asOf)} 기준 · 최근 동기화 ${syncTime || "—"}${!window.__DEMO_API__ && data.autoSyncMinutes > 0 ? ` · ${data.autoSyncMinutes}분마다 자동 갱신` : ""}`
-    : `${dateText(data.asOf)} 기준 · 가짜 데이터로 자산 현황을 살펴봅니다`;
+    : `${dateText(data.asOf)} 기준 · 증권·현금·예적금 자산을 한눈에 살펴봅니다`;
   const dashAction = !window.__DEMO_API__ && data.connectedBrokers > 0
     ? `<div class="head-actions"><button type="button" class="button sync-now-btn${syncingAll ? " is-spinning" : ""}" data-sync-all data-sync-all-label="지금 동기화"${syncingAll ? " disabled" : ""}>${icon("refresh")}<span>${syncingAll ? "동기화 중..." : "지금 동기화"}</span></button>${addButton("trades")}</div>`
     : addButton("trades");
+
+  const hasUsd = data.holdings.some(h => instrument(h.instrumentId)?.currency !== "KRW") || cashList.some(c => c.currency !== "KRW");
+  donutDefaultCenterHtml = `<small>총 자산</small><strong>${dashboardClasses.filter(c => c.value > 0).length}가지</strong><span class="donut-sub">총 ${num(netWorth / 10000)}만원</span>`;
 
   return pageHead("대시보드", dashSub, dashAction) +
     `<section class="summary" aria-label="자산 요약">
       <div class="stat stat-hero">
         <div>
           <div class="stat-top">
-            <span class="stat-label">총 평가금액</span>
-            <span class="delta-pill ${tone(s.unrealizedPnlKrw)}">${signed(s.unrealizedReturnPct, 2)}%</span>
+            <span class="stat-label">총 자산 (증권 + 현금·예적금)</span>
+            <span class="delta-pill ${tone(s.unrealizedPnlKrw)}">투자 ${signed(s.unrealizedReturnPct, 2)}%</span>
           </div>
-          <div class="stat-value">${num(s.valueKrw)}<span class="stat-unit">원</span></div>
+          <div class="stat-value">${num(netWorth)}<span class="stat-unit">원</span></div>
         </div>
         <div class="stat-foot">
-          <span>매수원가 ${won(s.costKrw)}</span>
+          <span>증권 평가 ${won(s.valueKrw)} (원가 ${won(s.costKrw)})</span>
           <div class="meta-chips">
-            <span class="meta-chip">증권사 ${brokers.length}</span>
-            <span class="meta-chip">계좌 ${data.accounts.length}</span>
+            <span class="meta-chip">금융사 ${institutionNames.length}</span>
+            <span class="meta-chip">계좌 ${data.accounts.length + cashList.length}</span>
             <span class="meta-chip">종목 ${data.holdings.length}</span>
           </div>
         </div>
@@ -366,83 +516,81 @@ function dashboard() {
       <div class="stat">
         <div>
           <div class="stat-top">
-            <span class="stat-label">평가 수익</span>
+            <span class="stat-label">투자 평가 수익</span>
             <span class="delta-pill ${tone(s.unrealizedPnlKrw)}">${s.unrealizedPnlKrw >= 0 ? "수익" : "손실"}</span>
           </div>
           <div class="stat-value ${tone(s.unrealizedPnlKrw)}">${signed(s.unrealizedPnlKrw)}<span class="stat-unit">원</span></div>
         </div>
         <div class="stat-foot">
-          <span>실현 수익</span>
-          <strong class="${tone(s.realizedPnlKrw)}">${signed(s.realizedPnlKrw)}원</strong>
+          <span>실현 <strong class="${tone(s.realizedPnlKrw)}">${signed(s.realizedPnlKrw)}원</strong></span>
+          <span>누적 배당 <strong>${won(s.dividendNetKrw)}</strong></span>
         </div>
       </div>
       <div class="stat">
         <div>
           <div class="stat-top">
-            <span class="stat-label">누적 수령 배당</span>
-            <span class="meta-chip">세후</span>
+            <span class="stat-label">현금 · 예·적금</span>
+            <a class="meta-chip link-chip" href="#banking">관리 →</a>
           </div>
-          <div class="stat-value">${num(s.dividendNetKrw)}<span class="stat-unit">원</span></div>
+          <div class="stat-value">${num(b.totalBalanceKrw)}<span class="stat-unit">원</span></div>
         </div>
         <div class="stat-foot">
-          <span>지급일 환율 적용</span>
-          <span>USD ${num(usdRate, 2)}원</span>
+          <span>입출금·예수금 ${won(b.liquidCashKrw)}</span>
+          <span>만기 예상 세후이자 +${won(b.expectedInterestNetKrw)}</span>
         </div>
       </div>
     </section>
 
-    <div class="split">
-      <section class="panel">
+    <div class="split${selectedAssetClass ? " has-detail" : ""}" id="dashboard-split">
+      <section class="panel" id="allocation-panel">
         <div class="section-head">
           <h2>자산 구성</h2>
-          <span class="small muted">항목에 마우스를 올려 비중 확인</span>
+          <span class="small muted" id="allocation-hint">${selectedAssetClass ? "다시 클릭하면 닫힙니다" : "항목 클릭 시 상세 품목 보기"}</span>
         </div>
         <div class="allocation" id="allocation-widget">
           <div class="donut">
-            <svg viewBox="0 0 196 196" role="img" aria-label="자산 유형별 비중. 오른쪽 범례에서 수치를 확인할 수 있습니다.">${arcs}</svg>
-            <div class="donut-center" id="donut-center">
-              <small>자산 유형</small>
-              <strong>${dashboardClasses.filter(c => c.value > 0).length}가지</strong>
-              <span class="donut-sub">총 ${num(s.valueKrw / 10000)}만원</span>
-            </div>
+            <svg viewBox="0 0 196 196" role="img" aria-label="자산 유형별 비중. 오른쪽 범례를 클릭해 구성 품목을 확인할 수 있습니다.">${arcs}</svg>
+            <div class="donut-center" id="donut-center">${donutDefaultCenterHtml}</div>
           </div>
           <ul class="legend">
             ${dashboardClasses.map(c => {
-              const pct = s.valueKrw ? (c.value / s.valueKrw) * 100 : 0;
-              return `<li data-slice="${c.index}" tabindex="0"><i class="swatch" style="background:var(--chart-${c.index + 1})"></i><span><span class="legend-name">${c.name}</span><small>${num(c.value / 10000)}만원</small></span><strong>${num(pct, 1)}%</strong></li>`;
+              const pct = netWorth ? (c.value / netWorth) * 100 : 0;
+              const isSelected = selectedAssetClass === c.name;
+              return `<li data-slice="${c.index}" class="${isSelected ? "is-selected" : ""}" role="button" tabindex="0" aria-pressed="${isSelected}"><i class="swatch" style="background:var(--chart-${c.index + 1})"></i><span><span class="legend-name">${c.name}</span><small>${num(c.value / 10000)}만원</small></span><strong>${num(pct, 1)}%</strong><span class="legend-chevron" aria-hidden="true">›</span></li>`;
             }).join("")}
           </ul>
         </div>
       </section>
 
-      <section class="panel">
+      ${selectedAssetClass ? assetDetailPanelMarkup(selectedAssetClass, false) : ""}
+
+      <section class="panel" id="account-panel">
         <div class="section-head">
           <h2>계좌별 자산</h2>
           <div class="range" aria-label="자산 배분 기준">
-            <button type="button" data-allocation="broker" aria-pressed="${allocationMode === "broker"}">증권사</button>
+            <button type="button" data-allocation="broker" aria-pressed="${allocationMode === "broker"}">금융사</button>
             <button type="button" data-allocation="account" aria-pressed="${allocationMode === "account"}">계좌</button>
           </div>
         </div>
         <div class="bar-list">
-          ${allocationRows.map(b => {
-            const pct = s.valueKrw ? (b.value / s.valueKrw) * 100 : 0;
-            const detail = b.detail || data.accounts.filter(a => a.broker === b.name).map(a => a.name).join(" · ");
+          ${allocationRows.map(row => {
+            const pct = netWorth ? (row.value / netWorth) * 100 : 0;
             return `<div class="bar-row">
               <div class="bar-label">
-                <span><span class="bar-label-main">${b.name}</span><small>${detail}</small></span>
-                <span class="bar-label-right"><span class="bar-pct">${num(pct, 1)}%</span><strong>${num(b.value / 10000)}만원</strong></span>
+                <span><span class="bar-label-main">${html(row.name)}</span><small>${html(row.detail)}</small></span>
+                <span class="bar-label-right"><span class="bar-pct">${num(pct, 1)}%</span><strong>${num(row.value / 10000)}만원</strong></span>
               </div>
-              <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:var(--chart-${b.index + 1})"></div></div>
+              <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:var(--chart-${row.index + 1})"></div></div>
             </div>`;
           }).join("")}
         </div>
-        <p class="note">${data.holdings.some(h => instrument(h.instrumentId)?.currency !== "KRW")
-          ? `적용 환율 1 USD = ${num(usdRate, 2)}원 · 모든 평가금액은 원화(KRW)로 환산됩니다.`
-          : `보유종목은 모두 원화(KRW) 자산입니다 · 참고 환율 1 USD = ${num(usdRate, 2)}원`}</p>
+        <p class="note">${hasUsd
+          ? `적용 환율 1 USD = ${num(usdRate, 2)}원 · 모든 평가금액과 외화 예수금은 원화(KRW)로 환산됩니다.`
+          : `보유 자산은 모두 원화(KRW)입니다 · 참고 환율 1 USD = ${num(usdRate, 2)}원`}</p>
       </section>
     </div>
 
-    <section class="panel table-panel">
+    <section class="panel table-panel" id="holdings-panel">
       <div class="section-head">
         <div><h2>보유종목</h2><span class="count-chip">${data.holdings.length}</span></div>
         <div class="sort-controls">
@@ -486,47 +634,166 @@ function dashboard() {
     </section>`;
 }
 
-function wireDonutInteraction() {
+function applyDonutHighlight(idx) {
   const widget = $("#allocation-widget");
   const center = $("#donut-center");
   if (!widget || !center || !data) return;
-  const total = data.summary.valueKrw || 0;
-  const defaultHtml = center.innerHTML;
-  const setHighlight = idx => {
-    const arcs = widget.querySelectorAll(".donut-arc");
-    const items = widget.querySelectorAll(".legend li");
-    if (idx === null) {
-      arcs.forEach(el => { el.classList.remove("is-active", "is-dimmed"); });
-      items.forEach(el => { el.classList.remove("is-active", "is-dimmed"); });
-      center.innerHTML = defaultHtml;
-      return;
-    }
-    const item = dashboardClasses[idx];
-    if (!item) return;
-    const pct = total ? (item.value / total) * 100 : 0;
-    arcs.forEach(el => {
-      const match = Number(el.dataset.slice) === idx;
-      el.classList.toggle("is-active", match);
-      el.classList.toggle("is-dimmed", !match);
+  const total = data.banking?.netWorthKrw ?? data.summary.valueKrw ?? 0;
+  const arcs = widget.querySelectorAll(".donut-arc");
+  const items = widget.querySelectorAll(".legend li");
+  const effectiveIdx = idx !== null ? idx : (selectedAssetClass ? dashboardClasses.findIndex(c => c.name === selectedAssetClass) : -1);
+
+  if (effectiveIdx === null || effectiveIdx < 0) {
+    arcs.forEach(el => { el.classList.remove("is-active", "is-dimmed"); });
+    items.forEach(el => { el.classList.remove("is-active", "is-dimmed"); });
+    center.innerHTML = donutDefaultCenterHtml;
+    return;
+  }
+  const item = dashboardClasses[effectiveIdx];
+  if (!item) return;
+  const pct = total ? (item.value / total) * 100 : 0;
+  arcs.forEach(el => {
+    const match = Number(el.dataset.slice) === effectiveIdx;
+    el.classList.toggle("is-active", match);
+    el.classList.toggle("is-dimmed", !match);
+  });
+  items.forEach(el => {
+    const match = Number(el.dataset.slice) === effectiveIdx;
+    el.classList.toggle("is-active", match);
+    el.classList.toggle("is-dimmed", !match);
+  });
+  center.innerHTML = `<small>${html(item.name)}</small><strong>${num(pct, 1)}%</strong><span class="donut-sub">${num(item.value / 10000)}만원</span>`;
+}
+
+function toggleAssetClassDetail(rawClass) {
+  const prev = selectedAssetClass;
+  const next = rawClass && prev !== rawClass ? rawClass : null;
+  if (prev === next) return;
+
+  const splitEl = $("#dashboard-split");
+  const accountEl = $("#account-panel");
+  const holdingsEl = $("#holdings-panel");
+  const widget = $("#allocation-widget");
+  if (!splitEl || !accountEl || !widget) {
+    selectedAssetClass = next;
+    render();
+    return;
+  }
+
+  const hint = $("#allocation-hint");
+  const syncSelectionState = () => {
+    widget.querySelectorAll(".legend li").forEach(li => {
+      const item = dashboardClasses[Number(li.dataset.slice)];
+      const isSel = Boolean(next && item?.name === next);
+      li.classList.toggle("is-selected", isSel);
+      li.setAttribute("aria-pressed", String(isSel));
     });
-    items.forEach(el => {
-      const match = Number(el.dataset.slice) === idx;
-      el.classList.toggle("is-active", match);
-      el.classList.toggle("is-dimmed", !match);
-    });
-    center.innerHTML = `<small>${html(item.name)}</small><strong>${num(pct, 1)}%</strong><span class="donut-sub">${num(item.value / 10000)}만원</span>`;
+    if (hint) hint.textContent = next ? "다시 클릭하면 닫힙니다" : "항목 클릭 시 상세 품목 보기";
+    applyDonutHighlight(null);
   };
-  let lockedIdx = null;
+
+  // Switch between two open asset classes without moving Row 2 (#account-panel)
+  if (prev !== null && next !== null) {
+    selectedAssetClass = next;
+    const oldDetail = $("#asset-detail-panel");
+    if (oldDetail) oldDetail.outerHTML = assetDetailPanelMarkup(next, false);
+    syncSelectionState();
+    return;
+  }
+
+  const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  accountEl.getAnimations?.().forEach(a => a.cancel());
+  holdingsEl?.getAnimations?.().forEach(a => a.cancel());
+  const firstAccountRect = accountEl.getBoundingClientRect();
+  const firstHoldingsRect = holdingsEl?.getBoundingClientRect();
+  const oldDetailEl = $("#asset-detail-panel");
+
+  if (next === null && oldDetailEl) {
+    if (!reduced) {
+      const splitRect = splitEl.getBoundingClientRect();
+      const oldRect = oldDetailEl.getBoundingClientRect();
+      const ghost = oldDetailEl.cloneNode(true);
+      ghost.removeAttribute("id");
+      ghost.style.position = "absolute";
+      ghost.style.top = `${oldRect.top - splitRect.top}px`;
+      ghost.style.left = `${oldRect.left - splitRect.left}px`;
+      ghost.style.width = `${oldRect.width}px`;
+      ghost.style.height = `${oldRect.height}px`;
+      ghost.style.margin = "0";
+      ghost.style.pointerEvents = "none";
+      ghost.style.zIndex = "2";
+      splitEl.appendChild(ghost);
+      const anim = ghost.animate(
+        [{ opacity: 1, transform: "scale(1)" }, { opacity: 0, transform: "scale(0.985)" }],
+        { duration: 160, easing: "ease-out", fill: "forwards" }
+      );
+      anim.onfinish = () => ghost.remove();
+    }
+    oldDetailEl.remove();
+  }
+
+  selectedAssetClass = next;
+  splitEl.classList.toggle("has-detail", Boolean(next));
+  if (next !== null) {
+    accountEl.insertAdjacentHTML("beforebegin", assetDetailPanelMarkup(next, !reduced));
+  }
+  syncSelectionState();
+
+  if (reduced) return;
+  const lastAccountRect = accountEl.getBoundingClientRect();
+  const dx = firstAccountRect.left - lastAccountRect.left;
+  const dy = firstAccountRect.top - lastAccountRect.top;
+  if (Math.abs(dx) > 1 || Math.abs(dy) > 1) {
+    accountEl.animate(
+      [
+        { transform: `translate(${dx}px, ${dy}px)`, width: `${firstAccountRect.width}px` },
+        { transform: "translate(0, 0)", width: `${lastAccountRect.width}px` }
+      ],
+      { duration: 360, easing: "cubic-bezier(0.2, 0, 0, 1)" }
+    );
+  }
+  if (holdingsEl && firstHoldingsRect) {
+    const lastHoldingsRect = holdingsEl.getBoundingClientRect();
+    const hDy = firstHoldingsRect.top - lastHoldingsRect.top;
+    if (Math.abs(hDy) > 1) {
+      holdingsEl.animate(
+        [{ transform: `translateY(${hDy}px)` }, { transform: "translateY(0)" }],
+        { duration: 360, easing: "cubic-bezier(0.2, 0, 0, 1)" }
+      );
+    }
+  }
+}
+
+function wireDonutInteraction() {
+  const widget = $("#allocation-widget");
+  if (!widget || !data) return;
+  applyDonutHighlight(null);
+
+  const legend = widget.querySelector(".legend");
+  const svg = widget.querySelector(".donut svg");
+  legend?.addEventListener("mouseleave", () => applyDonutHighlight(null));
+  svg?.addEventListener("mouseleave", () => applyDonutHighlight(null));
+
   widget.querySelectorAll("[data-slice]").forEach(el => {
     const idx = Number(el.dataset.slice);
-    el.addEventListener("mouseenter", () => { if (lockedIdx === null) setHighlight(idx); });
-    el.addEventListener("focus", () => { if (lockedIdx === null) setHighlight(idx); });
-    el.addEventListener("mouseleave", () => { if (lockedIdx === null) setHighlight(null); });
-    el.addEventListener("blur", () => { if (lockedIdx === null) setHighlight(null); });
+    el.addEventListener("mouseenter", () => applyDonutHighlight(idx));
+    el.addEventListener("focus", () => applyDonutHighlight(idx));
+    el.addEventListener("blur", () => requestAnimationFrame(() => {
+      if (!widget.contains(document.activeElement)) applyDonutHighlight(null);
+    }));
     el.addEventListener("click", () => {
-      lockedIdx = lockedIdx === idx ? null : idx;
-      setHighlight(lockedIdx);
+      const cls = dashboardClasses[idx]?.name;
+      if (cls) toggleAssetClassDetail(cls);
     });
+    if (el.tagName === "LI") {
+      el.addEventListener("keydown", e => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          const cls = dashboardClasses[idx]?.name;
+          if (cls) toggleAssetClassDetail(cls);
+        }
+      });
+    }
   });
 }
 
@@ -556,6 +823,161 @@ function holdingsTable() {
       <td class="num">${num(h.dividendNetKrw)}<span class="secondary">세후 KRW</span></td>
     </tr>`;
   }).join(""), "보유종목 표", "holdings-desktop");
+}
+
+/* Banking / Cash & Savings */
+const CASH_CATEGORY_LABELS = { checking: "입출금 · 파킹", deposit: "정기예금", installment: "정기적금", broker_cash: "증권 예수금" };
+const TAX_LABELS = { normal: "일반과세 15.4%", preferential: "세금우대 9.5%", taxfree: "비과세" };
+
+function bankingPage() {
+  const list = data.cashHoldings || [];
+  const b = data.banking || { totalBalanceKrw: 0, liquidCashKrw: 0, savingsKrw: 0, accruedInterestNetKrw: 0, expectedInterestNetKrw: 0, maturityTotalNetKrw: 0 };
+  const filtered = bankingFilter === "all" ? list : list.filter(c => c.category === bankingFilter);
+  const savingsItems = filtered.filter(c => c.category === "deposit" || c.category === "installment");
+  const liquidItems = filtered.filter(c => c.category === "checking" || c.category === "broker_cash");
+  const mobile = innerWidth <= 760;
+
+  const upcoming = [];
+  for (const c of list) {
+    if (c.category === "installment" && c.nextPaymentDate) {
+      upcoming.push({ date: c.nextPaymentDate, kind: "납입", name: c.name, amountKrw: c.principal * c.fxRate });
+    }
+    if ((c.category === "deposit" || c.category === "installment") && c.maturityDate && !c.matured) {
+      upcoming.push({ date: c.maturityDate, kind: "만기", name: c.name, amountKrw: c.maturityTotalNetKrw });
+    }
+  }
+  upcoming.sort((x, y) => x.date.localeCompare(y.date));
+  const nextEvent = upcoming[0];
+
+  const action = !window.__DEMO_API__ && data.connectedBrokers > 0
+    ? `<div class="head-actions"><button type="button" class="button sync-now-btn${syncingAll ? " is-spinning" : ""}" data-sync-all data-sync-all-label="예수금 동기화"${syncingAll ? " disabled" : ""}>${icon("refresh")}<span>${syncingAll ? "동기화 중..." : "예수금 동기화"}</span></button>${addButton("cash-accounts")}</div>`
+    : addButton("cash-accounts");
+
+  const filterTabs = [
+    ["all", "전체"],
+    ["checking", "입출금·파킹"],
+    ["deposit", "정기예금"],
+    ["installment", "정기적금"],
+    ["broker_cash", "증권 예수금"]
+  ];
+
+  const savingsCards = savingsItems.map(c => {
+    const isInstallment = c.category === "installment";
+    const ddayText = c.matured ? "만기 도래" : `D-${c.daysLeft}`;
+    const progressText = isInstallment
+      ? `${c.paidCount} / ${c.totalInstallments}회 납입 (${num(c.progressPct, 0)}%)`
+      : `경과 ${c.elapsedDays} / ${c.totalDays}일 (${num(c.progressPct, 0)}%)`;
+    const progressSub = isInstallment
+      ? `월 ${money(c.principal, c.currency)}${c.currency === "KRW" ? "원" : ""} · 매월 ${c.paymentDay}일${c.nextPaymentDate ? ` · 다음 ${dateText(c.nextPaymentDate)}` : ""}`
+      : `${dateText(c.startDate)} ~ ${dateText(c.maturityDate)}`;
+    return `<section class="panel savings-card">
+      <div class="savings-head">
+        <div class="savings-title-wrap">
+          <div class="savings-title">${html(c.name)}</div>
+          <p class="savings-sub">${html(c.institution)}${c.memo ? ` · ${html(c.memo)}` : ""}</p>
+          <div class="savings-badges">
+            <span class="badge-pill ${isInstallment ? "is-installment" : "is-deposit"}">${CASH_CATEGORY_LABELS[c.category]}</span>
+            <span class="badge-pill">연 ${num(c.rate, 2)}% · ${c.interestType === "compound" ? "월복리" : "단리"}</span>
+            <span class="badge-pill">${TAX_LABELS[c.taxType] || "일반과세"}</span>
+            <span class="badge-pill is-dday">${ddayText}</span>
+          </div>
+        </div>
+        <div class="savings-head-actions">
+          <button type="button" class="button quiet" data-edit="cash-accounts:${c.id}">수정</button>
+          <button type="button" class="button quiet danger" data-delete="cash-accounts:${c.id}">삭제</button>
+        </div>
+      </div>
+      <div class="savings-progress">
+        <div class="savings-progress-head">
+          <span>${progressText}</span>
+          <span class="small muted">${progressSub}</span>
+        </div>
+        <div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, Math.max(0, c.progressPct || 0))}%;background:${isInstallment ? "var(--success)" : "var(--accent)"}"></div></div>
+      </div>
+      <div class="savings-metrics">
+        <div class="savings-metric"><span>현재 납입원금</span><strong>${won(c.balanceKrw)}</strong>${c.currency !== "KRW" ? `<small>${money(c.paidNative, c.currency)} ${c.currency}</small>` : ""}</div>
+        <div class="savings-metric"><span>경과 세후이자</span><strong class="profit">+${won(c.accruedNetKrw)}</strong><small>기준일 ${dateText(data.asOf)}</small></div>
+        <div class="savings-metric"><span>만기 예상 세후이자</span><strong class="profit">+${won(c.maturityInterestNetKrw)}</strong><small>세전 ${won(c.maturityInterestGrossKrw)}</small></div>
+        <div class="savings-metric"><span>만기 예상 수령액</span><strong>${won(c.maturityTotalNetKrw)}</strong><small>원금 ${won(c.maturityPrincipalKrw)}</small></div>
+      </div>
+      ${isInstallment && c.schedule.length ? `<details${mobile ? "" : ""}>
+        <summary>회차별 납입 일정 <span class="num">${c.totalInstallments}회</span></summary>
+        ${table(["회차", "납입 예정일", "납입액", "누적 원금", "상태"], c.schedule.map(s => `<tr>
+          <td>${s.round}회</td>
+          <td>${dateText(s.date)}</td>
+          <td class="num">${won(s.amountKrw)}</td>
+          <td class="num">${won(s.cumulativeKrw)}</td>
+          <td class="num"><span class="badge-pill${s.paid ? " is-api" : ""}">${s.paid ? "납입 완료" : "예정"}</span></td>
+        </tr>`).join(""), `${c.name} 납입 일정`, "", 2)}
+      </details>` : ""}
+    </section>`;
+  }).join("");
+
+  const liquidSection = liquidItems.length ? `<div class="savings-section-title">
+      <div><h2>입출금 · 증권사 예수금</h2><span class="count-chip">${liquidItems.length}계좌</span></div>
+      <span class="small muted">수시 입출금 및 매수 대기자금</span>
+    </div>
+    <section class="panel table-panel">
+      ${table(["계좌 / 금융기관", "구분", "금리 / 과세", "연 예상 세후이자", "현재 잔액 (KRW)", "관리"], liquidItems.map(c => {
+        const balanceNative = c.currency === "KRW" ? "" : `${money(c.principal, c.currency)} ${c.currency} · 환율 ${num(c.fxRate, 2)}`;
+        const sourceTag = c.source === "api" ? '<span class="badge-pill is-api">API 자동</span>' : "";
+        return `<tr>
+          <td class="holding-name"><strong>${html(c.name)}</strong><span class="secondary">${html(c.institution)}${c.memo ? ` · ${html(c.memo)}` : ""} ${sourceTag}</span></td>
+          <td><span class="badge-pill ${c.category === "checking" ? "is-checking" : ""}">${CASH_CATEGORY_LABELS[c.category]}</span></td>
+          <td class="num">${c.rate > 0 ? `연 ${num(c.rate, 2)}%` : "—"}<span class="secondary">${TAX_LABELS[c.taxType] || "일반과세"}</span></td>
+          <td class="num">${c.annualInterestNetKrw > 0 ? `+${won(c.annualInterestNetKrw)}` : "—"}</td>
+          <td class="num"><strong>${won(c.balanceKrw)}</strong>${balanceNative ? `<span class="secondary">${balanceNative}</span>` : ""}</td>
+          <td class="num"><button type="button" class="button quiet" data-edit="cash-accounts:${c.id}">수정</button><button type="button" class="button quiet danger" data-delete="cash-accounts:${c.id}">삭제</button></td>
+        </tr>`;
+      }).join(""), "입출금 및 예수금 계좌 목록", "cash-desktop")}
+      <div class="cash-mobile">
+        ${liquidItems.map(c => `<details class="m-row">
+          <summary class="m-row-main">
+            <div class="m-row-left">
+              <strong class="m-name"><i class="asset-dot" style="background:var(--chart-6)"></i><span>${html(c.name)}</span></strong>
+              <span class="m-sub">${html(c.institution)} · ${CASH_CATEGORY_LABELS[c.category]}${c.rate > 0 ? ` · 연 ${num(c.rate, 2)}%` : ""}</span>
+            </div>
+            <div class="m-row-right">
+              <strong class="m-val">${won(c.balanceKrw)}</strong>
+              <span class="m-sub">${c.source === "api" ? "API 자동" : (c.currency !== "KRW" ? `${money(c.principal, c.currency)} ${c.currency}` : (c.annualInterestNetKrw > 0 ? `연 +${won(c.annualInterestNetKrw)}` : "현금"))}</span>
+            </div>
+          </summary>
+          <div class="m-row-detail">
+            <div><span>과세 구분</span><strong>${TAX_LABELS[c.taxType] || "일반과세"}</strong></div>
+            <div><span>연 예상 세후이자</span><strong>${c.annualInterestNetKrw > 0 ? `+${won(c.annualInterestNetKrw)}` : "—"}</strong></div>
+            ${c.memo ? `<div><span>메모</span><strong>${html(c.memo)}</strong></div>` : ""}
+            <div class="m-row-actions">
+              <button type="button" class="button quiet" data-edit="cash-accounts:${c.id}">수정</button>
+              <button type="button" class="button quiet danger" data-delete="cash-accounts:${c.id}">삭제</button>
+            </div>
+          </div>
+        </details>`).join("")}
+      </div>
+    </section>` : "";
+
+  return pageHead("현금 · 예·적금", "은행 입출금, 정기예금, 정기적금과 증권사 예수금을 통합 관리합니다.", action) +
+    `<div class="notice">은행 예·적금은 국내 오픈뱅킹 심사 제약으로 직접 등록·관리하며, 가입일·금리·만기일만 입력하면 회차와 세후 이자를 자동 계산합니다. 증권사 예수금은 API 동기화 시 자동 갱신됩니다.</div>
+    <div class="trend-summary bond-summary desktop-only-grid">
+      <div class="trend-tile"><small>현금 · 예·적금 합계</small><strong>${won(b.totalBalanceKrw)}</strong><span class="tile-sub">입출금·예수금 ${won(b.liquidCashKrw)} · 예·적금 원금 ${won(b.savingsKrw)}</span></div>
+      <div class="trend-tile"><small>예·적금 만기 예상 세후이자</small><strong class="profit">+${won(b.expectedInterestNetKrw)}</strong><span class="tile-sub">경과 세후이자 +${won(b.accruedInterestNetKrw)} · 만기 수령 ${won(b.maturityTotalNetKrw)}</span></div>
+      <div class="trend-tile"><small>다가오는 일정</small><strong>${nextEvent ? `${dateText(nextEvent.date)} (${nextEvent.kind})` : "—"}</strong><span class="tile-sub">${nextEvent ? `${html(nextEvent.name)} · ${won(nextEvent.amountKrw)}` : "예정된 납입·만기 일정 없음"}</span></div>
+    </div>
+    <div class="mobile-kpi-card bond-mobile-summary">
+      <div class="mobile-kpi-main">
+        <span class="small muted">현금 · 예·적금 합계 (${list.length}계좌)</span>
+        <strong>${won(b.totalBalanceKrw)}</strong>
+        <span class="mobile-kpi-delta profit">만기 예상 세후이자 +${won(b.expectedInterestNetKrw)}</span>
+      </div>
+      <div class="mobile-kpi-foot"><span>유동 현금 ${won(b.liquidCashKrw)}</span><span>${nextEvent ? `다음 ${nextEvent.kind} ${dateText(nextEvent.date)}` : "예·적금 " + won(b.savingsKrw)}</span></div>
+    </div>
+    <div class="banking-toolbar">
+      <div class="range" aria-label="계좌 구분 필터">
+        ${filterTabs.map(([k, label]) => `<button type="button" data-cash-filter="${k}" aria-pressed="${bankingFilter === k}">${label}</button>`).join("")}
+      </div>
+    </div>
+    ${!filtered.length
+      ? `<div class="panel empty">조건에 맞는 계좌·예적금이 없습니다. 오른쪽 위 버튼으로 추가해 보세요.</div>`
+      : `${savingsItems.length ? `<div class="savings-section-title"><div><h2>정기예금 · 정기적금</h2><span class="count-chip">${savingsItems.length}상품</span></div><span class="small muted">만기 세후 이자 자동 계산</span></div><div class="savings-grid">${savingsCards}</div>` : ""}${liquidSection}`}`;
 }
 
 /* Trades */
@@ -1557,12 +1979,22 @@ content.addEventListener("click", e => {
       delete checkResults[id];
     });
   }
+  if ("closeAssetDetail" in target.dataset) { toggleAssetClassDetail(null); return; }
   if (target.id === "retry-settings") { settingsError = ""; paintSettings(); loadSettings(); }
-  if (target.dataset.add) openEditor(target.dataset.add);
-  if (target.dataset.edit) { const [kind, id] = target.dataset.edit.split(":"); openEditor(kind, Number(id)); }
+  if (target.dataset.cashFilter) { bankingFilter = target.dataset.cashFilter; render(); $(`[data-cash-filter="${bankingFilter}"]`)?.focus(); }
+  if (target.dataset.add) {
+    if (target.dataset.add === "cash-accounts") openCashEditor();
+    else openEditor(target.dataset.add);
+  }
+  if (target.dataset.edit) {
+    const [kind, id] = target.dataset.edit.split(":");
+    if (kind === "cash-accounts") openCashEditor(Number(id));
+    else openEditor(kind, Number(id));
+  }
   if (target.dataset.delete) {
     const [kind, id] = target.dataset.delete.split(":");
-    confirmAction(`이 ${kind === "trades" ? "거래" : "배당"}를 삭제할까요?`, "삭제하면 관련 집계가 다시 계산됩니다. 이 작업은 취소할 수 없습니다.", "삭제", () => api(`${kind}/${id}`, { method: "DELETE" }));
+    const itemLabel = kind === "trades" ? "거래" : kind === "dividends" ? "배당" : "계좌 · 예적금";
+    confirmAction(`이 ${itemLabel}를 삭제할까요?`, "삭제하면 관련 집계가 다시 계산됩니다. 이 작업은 취소할 수 없습니다.", "삭제", () => api(`${kind}/${id}`, { method: "DELETE" }));
   }
   if (target.dataset.range) { range = target.dataset.range; render(); $(`[data-range="${range}"]`).focus(); }
   if (target.dataset.trendMetric) { trendMobileMetric = target.dataset.trendMetric; render(); $(`[data-trend-metric="${trendMobileMetric}"]`).focus(); }
@@ -1591,6 +2023,172 @@ content.addEventListener("click", e => {
     });
   }
 });
+
+/* Cash / Savings Editor Dialog */
+function openCashEditor(id) {
+  const row = id ? (data.cashAccounts || []).find(r => r.id === id) : null;
+  const cat = row?.category || "deposit";
+  const defaultStart = row?.startDate || data.asOf;
+  const defaultMaturity = row?.maturityDate || addMonthsClamped(defaultStart, 12);
+  const usdRate = data.fxRates.find(f => f.currency === "USD")?.rate || 1430;
+  const title = `계좌 · 예적금 ${id ? "수정" : "추가"}`;
+
+  editor.innerHTML = `<form id="cash-form">
+    <div class="dialog-head"><h2 id="dialog-title">${title}</h2><button type="button" class="button quiet" data-close aria-label="닫기" title="닫기">${icon("close")}</button></div>
+    <datalist id="inst-list">
+      ${["토스뱅크", "카카오뱅크", "케이뱅크", "KB국민은행", "신한은행", "우리은행", "하나은행", "NH농협은행", "IBK기업은행", "SC제일은행", "새마을금고", "신협", "한국투자증권", "키움증권", "NH 나무", "토스증권", "미래에셋증권", "삼성증권"].map(n => `<option value="${n}">`).join("")}
+    </datalist>
+    <div class="form-grid">
+      <div class="field">
+        <label for="cash-category">구분</label>
+        <select id="cash-category" name="category">
+          <option value="checking"${cat === "checking" ? " selected" : ""}>입출금 · 파킹통장</option>
+          <option value="deposit"${cat === "deposit" ? " selected" : ""}>정기예금</option>
+          <option value="installment"${cat === "installment" ? " selected" : ""}>정기적금</option>
+          <option value="broker_cash"${cat === "broker_cash" ? " selected" : ""}>증권사 예수금</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="cash-currency">통화</label>
+        <select id="cash-currency" name="currency">
+          <option value="KRW"${(row?.currency || "KRW") === "KRW" ? " selected" : ""}>KRW (원)</option>
+          <option value="USD"${row?.currency === "USD" ? " selected" : ""}>USD ($)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="cash-institution">금융기관</label>
+        <input id="cash-institution" name="institution" list="inst-list" type="text" value="${html(row?.institution || "")}" placeholder="예: 토스뱅크, 신한은행" required>
+      </div>
+      <div class="field">
+        <label for="cash-name">계좌 · 상품명</label>
+        <input id="cash-name" name="name" type="text" value="${html(row?.name || "")}" placeholder="예: 쏠편한 정기예금" required>
+      </div>
+      <div class="field">
+        <label for="cash-principal" id="cash-principal-label">예치 원금</label>
+        <input id="cash-principal" name="principal" type="number" value="${html(row?.principal ?? "")}" min="0" step="any" placeholder="금액 입력" required>
+      </div>
+      <div class="field">
+        <label for="cash-rate">연 금리 (%)</label>
+        <input id="cash-rate" name="rate" type="number" value="${html(row?.rate ?? 3.2)}" min="0" max="100" step="0.01">
+      </div>
+      <div class="field" id="cash-interest-wrap">
+        <label for="cash-interestType">이자 방식</label>
+        <select id="cash-interestType" name="interestType">
+          <option value="simple"${(row?.interestType || "simple") === "simple" ? " selected" : ""}>단리</option>
+          <option value="compound"${row?.interestType === "compound" ? " selected" : ""}>월복리</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="cash-taxType">과세 구분</label>
+        <select id="cash-taxType" name="taxType">
+          <option value="normal"${(row?.taxType || "normal") === "normal" ? " selected" : ""}>일반과세 (15.4%)</option>
+          <option value="preferential"${row?.taxType === "preferential" ? " selected" : ""}>세금우대 (9.5%)</option>
+          <option value="taxfree"${row?.taxType === "taxfree" ? " selected" : ""}>비과세 (0%)</option>
+        </select>
+      </div>
+      <div class="field" id="cash-start-wrap">
+        <label for="cash-startDate">가입일</label>
+        <input id="cash-startDate" name="startDate" type="date" value="${html(defaultStart)}">
+      </div>
+      <div class="field" id="cash-maturity-wrap">
+        <label for="cash-maturityDate">만기일</label>
+        <input id="cash-maturityDate" name="maturityDate" type="date" value="${html(defaultMaturity)}">
+        <div class="quick-terms">
+          ${[6, 12, 24, 36].map(m => `<button type="button" class="button" data-quick-term="${m}">${m >= 12 ? `${m / 12}년` : `${m}개월`}</button>`).join("")}
+        </div>
+      </div>
+      <div class="field" id="cash-payday-wrap">
+        <label for="cash-paymentDay">매월 납입일 (1~31)</label>
+        <input id="cash-paymentDay" name="paymentDay" type="number" min="1" max="31" value="${html(row?.paymentDay ?? Number(defaultStart.slice(8, 10)))}">
+      </div>
+      <div class="field full">
+        <label for="cash-memo">메모 (선택)</label>
+        <input id="cash-memo" name="memo" type="text" value="${html(row?.memo || "")}" maxlength="200" placeholder="만기 자동해지, 우대조건 등">
+      </div>
+    </div>
+    <div id="cash-live-preview" class="live-preview-box"></div>
+    ${row?.source === "api" ? '<p class="dialog-note small">API로 자동 동기화된 예수금입니다. 다음 동기화 시 최신 잔고로 덮어씁니다.</p>' : ""}
+    <p id="form-error" class="error" role="alert"></p>
+    <div class="dialog-actions"><button class="button" type="button" data-close>취소</button><button class="button primary" type="submit" id="save-record">저장</button></div>
+  </form>`;
+
+  const form = $("#cash-form");
+  const catEl = $("#cash-category");
+  const labelEl = $("#cash-principal-label");
+  const interestWrap = $("#cash-interest-wrap");
+  const startWrap = $("#cash-start-wrap");
+  const maturityWrap = $("#cash-maturity-wrap");
+  const paydayWrap = $("#cash-payday-wrap");
+  const previewBox = $("#cash-live-preview");
+
+  const syncCashFormUI = () => {
+    const v = catEl.value;
+    const isSavings = v === "deposit" || v === "installment";
+    const isInstallment = v === "installment";
+    labelEl.textContent = v === "installment" ? "월 납입액" : v === "deposit" ? "예치 원금" : "현재 잔액";
+    interestWrap.hidden = !isSavings;
+    startWrap.hidden = !isSavings;
+    maturityWrap.hidden = !isSavings;
+    paydayWrap.hidden = !isInstallment;
+    $("#cash-startDate").required = isSavings;
+    $("#cash-maturityDate").required = isSavings;
+
+    const vals = Object.fromEntries(new FormData(form));
+    const fx = vals.currency === "USD" ? usdRate : 1;
+    const res = calculateSavingsPreview(vals, data.asOf, fx);
+    const taxRatio = TAX_RATES[vals.taxType] ?? 0.154;
+    if (!isSavings) {
+      previewBox.innerHTML = `<div class="live-preview-title">예상 환산 요약</div>
+        <div class="live-preview-row"><span>원화 환산 잔액</span><strong>${won(res.balanceKrw)}</strong></div>
+        <div class="live-preview-row"><span>적용 연 금리</span><strong>연 ${num(Number(vals.rate) || 0, 2)}%</strong></div>
+        <div class="live-preview-row"><span>연 예상 세후이자</span><strong class="profit">+${won(res.annualInterestNetKrw)}</strong></div>`;
+    } else if (!vals.startDate || !vals.maturityDate || vals.maturityDate <= vals.startDate) {
+      previewBox.innerHTML = `<div class="live-preview-title">만기 예상 계산</div>
+        <div class="live-preview-row"><span>만기 원금 합계</span><strong>—</strong></div>
+        <div class="live-preview-row"><span>세전 이자 / 세금</span><strong>—</strong></div>
+        <div class="live-preview-row"><span>만기 예상 세후 수령액</span><strong class="muted">가입일 이후 만기일 선택</strong></div>`;
+    } else {
+      const taxKrw = res.maturityInterestGrossKrw * taxRatio;
+      previewBox.innerHTML = `<div class="live-preview-title">만기 예상 계산 (${isInstallment ? `${res.totalInstallments}회 납입 기준` : "예치 기간 기준"})</div>
+        <div class="live-preview-row"><span>만기 원금 합계</span><strong>${won(res.maturityPrincipalKrw)}</strong></div>
+        <div class="live-preview-row"><span>세전 이자 / 세금</span><strong>+${won(res.maturityInterestGrossKrw)} / -${won(taxKrw)}</strong></div>
+        <div class="live-preview-row"><span>만기 예상 세후 수령액</span><strong class="profit">${won(res.maturityTotalNetKrw)}</strong></div>`;
+    }
+  };
+
+  form.addEventListener("input", syncCashFormUI);
+  form.addEventListener("change", syncCashFormUI);
+  form.querySelectorAll("[data-quick-term]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const base = $("#cash-startDate").value || data.asOf;
+      if (/^\d{4}-\d{2}-\d{2}$/.test(base)) {
+        $("#cash-maturityDate").value = addMonthsClamped(base, Number(btn.dataset.quickTerm));
+        syncCashFormUI();
+      }
+    });
+  });
+
+  editor.showModal();
+  syncCashFormUI();
+
+  form.addEventListener("submit", async e => {
+    e.preventDefault();
+    const button = $("#save-record");
+    if (button.disabled) return;
+    const values = Object.fromEntries(new FormData(form));
+    for (const control of form.elements) control.disabled = true;
+    editor.dataset.busy = "true"; button.textContent = "저장 중"; form.querySelector("#form-error").textContent = "";
+    try {
+      await api(`cash-accounts${id ? `/${id}` : ""}`, { method: id ? "PUT" : "POST", body: JSON.stringify(values) });
+      editor.close(); await load(); announce("계좌 · 예적금 정보를 저장하고 집계를 갱신했습니다.");
+    } catch (err) {
+      form.querySelector("#form-error").textContent = err.message;
+    } finally {
+      for (const control of form.elements) control.disabled = false;
+      delete editor.dataset.busy; button.textContent = "저장";
+    }
+  });
+}
 
 /* Record Editor Dialog */
 function openEditor(kind, id) {
