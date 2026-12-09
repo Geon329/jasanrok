@@ -1236,9 +1236,8 @@ function bankingPage() {
     </section>` : "";
 
   return pageHead("현금 · 예·적금", "은행 입출금, 정기예금, 정기적금과 증권사 예수금을 통합 관리합니다.", action) +
-    `<div class="notice">은행 예·적금은 국내 오픈뱅킹 심사 제약으로 직접 등록·관리하며, 가입일·금리·만기일만 입력하면 회차와 세후 이자를 자동 계산합니다. 증권사 예수금은 API 동기화 시 자동 갱신됩니다.</div>
-    <div class="trend-summary bond-summary desktop-only-grid">
-      <div class="trend-tile"><small>현금 · 예·적금 합계</small><strong>${won(b.totalBalanceKrw)}</strong><span class="tile-sub">입출금·예수금 ${won(b.liquidCashKrw)} · 예·적금 원금 ${won(b.savingsKrw)}</span></div>
+    `<div class="trend-summary bond-summary desktop-only-grid">
+      <div class="trend-tile"><small>현금 · 예·적금 합계</small><strong>${won(b.totalBalanceKrw)}</strong><span class="tile-sub">입출금·예수금 ${won(b.liquidCashKrw)} · 예·적금 ${won(b.savingsKrw)}</span></div>
       <div class="trend-tile"><small>예·적금 만기 예상 세후이자</small><strong class="profit">+${won(b.expectedInterestNetKrw)}</strong><span class="tile-sub">경과 세후이자 +${won(b.accruedInterestNetKrw)} · 만기 수령 ${won(b.maturityTotalNetKrw)}</span></div>
       <div class="trend-tile"><small>다가오는 일정</small><strong>${nextEvent ? `${dateText(nextEvent.date)} (${nextEvent.kind})` : "—"}</strong><span class="tile-sub">${nextEvent ? `${html(nextEvent.name)} · ${won(nextEvent.amountKrw)}` : "예정된 납입·만기 일정 없음"}</span></div>
     </div>
@@ -1257,7 +1256,8 @@ function bankingPage() {
     </div>
     ${!filtered.length
       ? `<div class="panel empty">조건에 맞는 계좌·예적금이 없습니다. 오른쪽 위 버튼으로 추가해 보세요.</div>`
-      : `${savingsItems.length ? `<div class="savings-section-title"><div><h2>정기예금 · 정기적금</h2><span class="count-chip">${savingsItems.length}상품</span></div><span class="small muted">만기 세후 이자 자동 계산</span></div><div class="savings-grid">${savingsCards}</div>` : ""}${liquidSection}`}`;
+      : `${savingsItems.length ? `<div class="savings-section-title"><div><h2>정기예금 · 정기적금</h2><span class="count-chip">${savingsItems.length}상품</span></div><span class="small muted">만기 세후 이자 자동 계산</span></div><div class="savings-grid">${savingsCards}</div>` : ""}${liquidSection}`}
+    <p class="note">은행 예·적금은 국내 오픈뱅킹 심사 제약으로 직접 등록·관리하며, 가입일·금리·만기일만 입력하면 회차와 세후 이자를 자동 계산합니다. 증권사 예수금은 API 동기화 시 자동 갱신됩니다.</p>`;
 }
 
 /* Trades */
@@ -1769,8 +1769,7 @@ function bondPage() {
   const mobile = innerWidth <= 760;
 
   return pageHead("채권", "보유 채권의 표면금리, 이자 지급일, 만기 원금 일정을 확인하세요.") +
-    `<div class="notice">예상 일정은 현재 보유 수량 기준입니다. 이자는 세전이며 외화는 ${dateText(data.asOf)} 환율로 환산합니다.</div>
-    ${data.bonds.length ? `<div class="trend-summary bond-summary desktop-only-grid">
+    `${data.bonds.length ? `<div class="trend-summary bond-summary desktop-only-grid">
       <div class="trend-tile"><small>보유 채권 총 평가금액</small><strong>${won(totalBondValue)}</strong><span class="tile-sub">총 ${data.bonds.length}개 종목</span></div>
       <div class="trend-tile"><small>연간 예상 세전 이자</small><strong>${won(annualInterestKrw)}</strong><span class="tile-sub">현재 보유 수량 · 기준일 환율</span></div>
       <div class="trend-tile"><small>가장 빠른 이자 지급일</small><strong>${nextEvent ? dateText(nextEvent.date) : "—"}</strong><span class="tile-sub">${nextEvent ? `${html(nextEvent.name)} · ${won(nextEvent.amount)}` : "예정 일정 없음"}</span></div>
@@ -1814,7 +1813,8 @@ function bondPage() {
           </details>
         </section>`;
       }).join("") : '<div class="panel empty">보유 채권이 없습니다. 거래내역에서 채권 매수를 입력하세요.</div>'}
-    </div>`;
+    </div>
+    <p class="note">예상 일정은 현재 보유 수량 기준입니다. 이자는 세전이며 외화는 ${dateText(data.asOf)} 환율로 환산합니다.</p>`;
 }
 
 /* CSV Import */
@@ -1908,6 +1908,8 @@ const timeText = value => {
 const brokerOf = id => settings.brokers.find(b => b.id === id);
 function settingsPage() {
   const autoMin = Number(data?.autoSyncMinutes ?? 5);
+  const autoSyncOn = autoMin > 0;
+  const displayAutoMin = autoSyncOn ? autoMin : 5;
   const autoTrade = data?.autoTradeSync !== false;
   const tradeDays = Number(data?.tradeSyncDays ?? 30);
   const autoDiv = data?.autoDividendSync !== false;
@@ -1917,59 +1919,72 @@ function settingsPage() {
   const sells = execs.filter(x => x.side === "sell").length;
   const divCount = data?.dividends?.length || 0;
   const divNetKrw = data?.summary?.dividendNetKrw || 0;
+  const connectedCount = data?.connectedBrokers || 0;
   const lastTxt = data?.syncedAt ? `최근 동기화 ${timeText(data.syncedAt)}` : "아직 동기화 기록 없음";
   const tradeLastTxt = data?.tradeSyncedAt ? `최근 확인 ${timeText(data.tradeSyncedAt)}` : "아직 조회 기록 없음";
   const divLastTxt = data?.dividendSyncedAt ? `최근 확인 ${timeText(data.dividendSyncedAt)}` : "아직 조회 기록 없음";
-  const canSync = !window.__DEMO_API__ && (data?.connectedBrokers > 0);
-  const autoOpts = [[0, "끄기 (수동)"], [1, "1분마다"], [5, "5분마다 (권장)"], [15, "15분마다"], [30, "30분마다"]];
+  const canSync = !window.__DEMO_API__ && connectedCount > 0;
+  const demoDisabled = window.__DEMO_API__ ? " disabled" : "";
+  const autoOpts = [[1, "1분마다"], [5, "5분마다 (권장)"], [15, "15분마다"], [30, "30분마다"]];
   const dayOpts = [[7, "최근 7일"], [30, "최근 30일"], [90, "최근 90일"]];
   const divDayOpts = [[90, "최근 90일"], [180, "최근 180일"], [365, "최근 1년"]];
-  return pageHead("설정", "증권사 Open API 연결, 자동 잔고 동기화, 매수/매도 및 배당 자동 기록을 관리합니다.") +
-    `<div class="notice">조회 전용 연결이며 주문 기능은 없습니다. 키와 계좌번호는 Windows 자격 증명 관리자에만 저장합니다. 연결 후 <strong>잔고 데이터 가져오기</strong>를 한 번 실행하면 이후 대시보드에서 자동·원클릭 갱신됩니다.</div>
-    <h2 class="settings-subheading">자동 잔고 동기화</h2>
-    <section class="panel autosync-bar" aria-label="자동 잔고 동기화">
-      <div class="autosync-info">
-        <h3>보유잔고 · 현재가 주기적 갱신</h3>
-        <p class="small muted">앱이 열려 있을 때 연결된 증권사의 최신 보유잔고·현재가를 자동으로 갱신합니다. · ${html(lastTxt)}</p>
+  return pageHead("설정", "증권사 Open API 연결과 자동 동기화·기록 주기를 관리합니다.") +
+    `<div class="notice"><span>조회 전용 연결이며 주문 기능은 없습니다. 키와 계좌번호는 Windows 자격 증명 관리자에만 저장합니다. 연결 후 <strong>잔고 데이터 가져오기</strong>를 한 번 실행하면 이후 대시보드에서 자동·원클릭 갱신됩니다.</span></div>
+    <h2 class="settings-subheading">자동 동기화 · 기록</h2>
+    <section class="panel settings-group" aria-label="자동 동기화 및 자동 기록">
+      <div class="settings-row">
+        <div class="settings-row-info">
+          <div class="settings-row-title">
+            <h3>보유잔고 · 현재가 동기화</h3>
+            <span class="count-chip">연결 ${connectedCount}곳</span>
+          </div>
+          <p class="small muted">앱이 열려 있을 때 최신 잔고와 현재가를 자동 갱신 · ${html(lastTxt)}</p>
+        </div>
+        <div class="settings-row-controls">
+          <label class="switch-wrap" title="자동 잔고 동기화 켜기/끄기">
+            <input type="checkbox" role="switch" class="toggle-switch" id="auto-sync-enabled" aria-label="자동 잔고 동기화 사용"${autoSyncOn ? " checked" : ""}${demoDisabled}>
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+          <label class="visually-hidden" for="auto-sync-select">자동 동기화 주기</label>
+          <select id="auto-sync-select"${window.__DEMO_API__ || !autoSyncOn ? " disabled" : ""}>${autoOpts.map(([v, l]) => `<option value="${v}"${v === displayAutoMin ? " selected" : ""}>${l}</option>`).join("")}</select>
+          <button type="button" class="button sync-now-btn${syncingAll ? " is-spinning" : ""}" data-sync-all data-sync-all-label="전체 동기화"${!canSync || syncingAll ? " disabled" : ""}>${icon("refresh")}<span>${syncingAll ? "동기화 중..." : "전체 동기화"}</span></button>
+        </div>
       </div>
-      <div class="autosync-controls">
-        <label class="visually-hidden" for="auto-sync-select">자동 동기화 주기</label>
-        <select id="auto-sync-select"${window.__DEMO_API__ ? " disabled" : ""}>${autoOpts.map(([v, l]) => `<option value="${v}"${v === autoMin ? " selected" : ""}>${l}</option>`).join("")}</select>
-        <button type="button" class="button primary sync-now-btn${syncingAll ? " is-spinning" : ""}" data-sync-all data-sync-all-label="전체 지금 동기화"${!canSync || syncingAll ? " disabled" : ""}>${icon("refresh")}<span>${syncingAll ? "동기화 중..." : "전체 지금 동기화"}</span></button>
+      <div class="settings-row">
+        <div class="settings-row-info">
+          <div class="settings-row-title">
+            <h3>매수 · 매도 체결내역</h3>
+            <span class="count-chip">누적 ${execs.length}건 · 매수 ${buys} · 매도 ${sells}</span>
+          </div>
+          <p class="small muted">체결내역을 중복 없이 거래내역 화면에 자동 기록 · ${html(tradeLastTxt)}</p>
+        </div>
+        <div class="settings-row-controls">
+          <label class="switch-wrap" title="매수/매도 자동 기록 켜기/끄기">
+            <input type="checkbox" role="switch" class="toggle-switch" id="trade-sync-enabled" aria-label="매수 / 매도 자동 기록 사용"${autoTrade ? " checked" : ""}${demoDisabled}>
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+          <label class="visually-hidden" for="trade-sync-days">체결 조회 기간</label>
+          <select id="trade-sync-days"${window.__DEMO_API__ || !autoTrade ? " disabled" : ""}>${dayOpts.map(([v, l]) => `<option value="${v}"${v === tradeDays ? " selected" : ""}>${l}</option>`).join("")}</select>
+          <button type="button" class="button sync-now-btn${syncingTrades ? " is-spinning" : ""}" data-sync-trades data-sync-trades-label="체결 가져오기"${!canSync || syncingTrades ? " disabled" : ""}>${icon("refresh")}<span>${syncingTrades ? "기록 중..." : "체결 가져오기"}</span></button>
+        </div>
       </div>
-    </section>
-    <h2 class="settings-subheading">매수 / 매도 자동 기록</h2>
-    <section class="panel autosync-bar" aria-label="매수 / 매도 자동 기록">
-      <div class="autosync-info">
-        <h3>체결내역 자동 수집 <span class="count-chip">누적 ${execs.length}건 · 매수 ${buys} · 매도 ${sells}</span></h3>
-        <p class="small muted">증권사에서 매수·매도한 체결내역을 중복 없이 거래내역 화면에 자동으로 기록합니다. · ${html(tradeLastTxt)}</p>
-      </div>
-      <div class="autosync-controls">
-        <label class="visually-hidden" for="trade-sync-enabled">매수 / 매도 자동 기록 사용</label>
-        <select id="trade-sync-enabled"${window.__DEMO_API__ ? " disabled" : ""}>
-          <option value="1"${autoTrade ? " selected" : ""}>자동 기록 켜기</option>
-          <option value="0"${!autoTrade ? " selected" : ""}>끄기 (수동)</option>
-        </select>
-        <label class="visually-hidden" for="trade-sync-days">조회 기간</label>
-        <select id="trade-sync-days"${window.__DEMO_API__ ? " disabled" : ""}>${dayOpts.map(([v, l]) => `<option value="${v}"${v === tradeDays ? " selected" : ""}>${l}</option>`).join("")}</select>
-        <button type="button" class="button sync-now-btn${syncingTrades ? " is-spinning" : ""}" data-sync-trades data-sync-trades-label="체결내역 가져오기"${!canSync || syncingTrades ? " disabled" : ""}>${icon("refresh")}<span>${syncingTrades ? "기록 중..." : "체결내역 가져오기"}</span></button>
-      </div>
-    </section>
-    <h2 class="settings-subheading">배당금 자동 기록</h2>
-    <section class="panel autosync-bar" aria-label="배당금 자동 기록">
-      <div class="autosync-info">
-        <h3>배당 · ETF 분배금 자동 수집 <span class="count-chip">${divCount}건 · 세후 ${won(divNetKrw)}</span></h3>
-        <p class="small muted">한국투자(국내)·토스(국내+미국)·NH(국내) 배당금을 중복 없이 배당 탭에 기록합니다. · ${html(divLastTxt)}</p>
-      </div>
-      <div class="autosync-controls">
-        <label class="visually-hidden" for="div-sync-enabled">배당금 자동 기록 사용</label>
-        <select id="div-sync-enabled"${window.__DEMO_API__ ? " disabled" : ""}>
-          <option value="1"${autoDiv ? " selected" : ""}>자동 기록 켜기</option>
-          <option value="0"${!autoDiv ? " selected" : ""}>끄기 (수동)</option>
-        </select>
-        <label class="visually-hidden" for="div-sync-days">배당 조회 기간</label>
-        <select id="div-sync-days"${window.__DEMO_API__ ? " disabled" : ""}>${divDayOpts.map(([v, l]) => `<option value="${v}"${v === divDays ? " selected" : ""}>${l}</option>`).join("")}</select>
-        <button type="button" class="button sync-now-btn${syncingDividends ? " is-spinning" : ""}" data-sync-dividends data-sync-dividends-label="배당내역 가져오기"${!canSync || syncingDividends ? " disabled" : ""}>${icon("refresh")}<span>${syncingDividends ? "조회 중..." : "배당내역 가져오기"}</span></button>
+      <div class="settings-row">
+        <div class="settings-row-info">
+          <div class="settings-row-title">
+            <h3>배당 · ETF 분배금</h3>
+            <span class="count-chip">${divCount}건 · 세후 ${won(divNetKrw)}</span>
+          </div>
+          <p class="small muted">한국투자(국내)·토스(국내+미국)·NH(국내) 배당금을 자동 기록 · ${html(divLastTxt)}</p>
+        </div>
+        <div class="settings-row-controls">
+          <label class="switch-wrap" title="배당금 자동 기록 켜기/끄기">
+            <input type="checkbox" role="switch" class="toggle-switch" id="div-sync-enabled" aria-label="배당금 자동 기록 사용"${autoDiv ? " checked" : ""}${demoDisabled}>
+            <span class="switch-track" aria-hidden="true"></span>
+          </label>
+          <label class="visually-hidden" for="div-sync-days">배당 조회 기간</label>
+          <select id="div-sync-days"${window.__DEMO_API__ || !autoDiv ? " disabled" : ""}>${divDayOpts.map(([v, l]) => `<option value="${v}"${v === divDays ? " selected" : ""}>${l}</option>`).join("")}</select>
+          <button type="button" class="button sync-now-btn${syncingDividends ? " is-spinning" : ""}" data-sync-dividends data-sync-dividends-label="배당 가져오기"${!canSync || syncingDividends ? " disabled" : ""}>${icon("refresh")}<span>${syncingDividends ? "조회 중..." : "배당 가져오기"}</span></button>
+        </div>
       </div>
     </section>
     <h2 class="settings-subheading">증권사 API 연결</h2>
@@ -2209,8 +2224,11 @@ function wirePage() {
     $("#preview-csv").classList.add("primary");
   });
   $("#preview-csv")?.addEventListener("click", runCsvPreview);
-  $("#auto-sync-select")?.addEventListener("change", async e => {
-    const minutes = Number(e.target.value);
+  const saveAutoSync = async () => {
+    const enabled = Boolean($("#auto-sync-enabled")?.checked);
+    const selectEl = $("#auto-sync-select");
+    if (selectEl) selectEl.disabled = Boolean(window.__DEMO_API__) || !enabled;
+    const minutes = enabled ? Number(selectEl?.value || 5) : 0;
     try {
       await api("settings/auto-sync", { method: "POST", body: JSON.stringify({ minutes }) });
       data.autoSyncMinutes = minutes;
@@ -2220,14 +2238,18 @@ function wirePage() {
         const t = shortTime(data.syncedAt);
         modeLabelEl.textContent = `API 동기화${t ? ` ${t}` : ""}${minutes > 0 ? ` · ${minutes}분 자동` : ""}`;
       }
-      announce(minutes > 0 ? `자동 동기화를 ${minutes}분마다로 설정했습니다.` : "자동 동기화를 껐습니다. 필요할 때 '지금 동기화'를 누르세요.");
+      announce(minutes > 0 ? `자동 동기화를 ${minutes}분마다로 설정했습니다.` : "자동 동기화를 껐습니다. 필요할 때 '전체 동기화'를 누르세요.");
     } catch (err) {
       announce(`자동 동기화 설정 실패: ${err.message}`);
     }
-  });
+  };
+  $("#auto-sync-enabled")?.addEventListener("change", saveAutoSync);
+  $("#auto-sync-select")?.addEventListener("change", saveAutoSync);
   const saveTradeSync = async () => {
-    const enabled = $("#trade-sync-enabled")?.value === "1";
-    const days = Number($("#trade-sync-days")?.value || 30);
+    const enabled = Boolean($("#trade-sync-enabled")?.checked);
+    const daysEl = $("#trade-sync-days");
+    if (daysEl) daysEl.disabled = Boolean(window.__DEMO_API__) || !enabled;
+    const days = Number(daysEl?.value || 30);
     try {
       await api("settings/trade-sync", { method: "POST", body: JSON.stringify({ enabled, days }) });
       data.autoTradeSync = enabled;
@@ -2240,8 +2262,10 @@ function wirePage() {
   $("#trade-sync-enabled")?.addEventListener("change", saveTradeSync);
   $("#trade-sync-days")?.addEventListener("change", saveTradeSync);
   const saveDivSync = async () => {
-    const enabled = $("#div-sync-enabled")?.value === "1";
-    const days = Number($("#div-sync-days")?.value || 365);
+    const enabled = Boolean($("#div-sync-enabled")?.checked);
+    const daysEl = $("#div-sync-days");
+    if (daysEl) daysEl.disabled = Boolean(window.__DEMO_API__) || !enabled;
+    const days = Number(daysEl?.value || 365);
     try {
       await api("settings/dividend-sync", { method: "POST", body: JSON.stringify({ enabled, days }) });
       data.autoDividendSync = enabled;
