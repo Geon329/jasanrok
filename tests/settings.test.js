@@ -143,7 +143,7 @@ describe("설정 API", () => {
     expect(check.body.error).toBe("주식잔고조회 실패 · HTTP 500 · error_code EGW00123 · 기간이 만료된 token 입니다.");
     const connection = (await ctx.send("/api/settings")).body.brokers[0].connection;
     expect(connection).toMatchObject({ status: "error", message: check.body.error });
-    expect(ctx.secrets.store.size).toBe(1);
+    expect(ctx.secrets.store.has("jasanrok/broker:kis")).toBe(true);
   });
 
   test("입력 검증: 계좌번호 자리수와 환경", async () => {
@@ -540,5 +540,55 @@ describe("설정 API", () => {
     st = (await ctx.send("/api/state")).body;
     expect(st.dataMode).toBe("fake");
     expect(st.cashHoldings).toHaveLength(6);
+  });
+
+  test("토큰 만료(EGW00123) 자동 재발급·재시도, 오류 상태 자동 복구, 재시작 후 토큰 캐시 재사용", async () => {
+    let tokenSeq = 0;
+    let activeToken = "";
+    const db = openDb(":memory:");
+    const secrets = fakeSecrets();
+    const calls = [];
+    const responder = (url, init) => {
+      if (url.includes("/oauth2/tokenP")) {
+        tokenSeq += 1;
+        activeToken = `tok_${tokenSeq}`;
+        return json({ access_token: activeToken, token_type: "Bearer", expires_in: 86400, access_token_token_expired: "2026-12-08 17:00:00" });
+      }
+      if (url.includes("inquire-balance")) {
+        if (init.headers.authorization !== `Bearer ${activeToken}`) {
+          return json({ rt_cd: "1", msg_cd: "EGW00123", msg1: "기간이 만료된 token 입니다." }, 500);
+        }
+        return json({ rt_cd: "0", msg_cd: "KIOK0510", msg1: "ok", output1: [{ pdno: "005930", prdt_name: "삼성전자", hldg_qty: "5", pchs_avg_pric: "60000", prpr: "70000" }], output2: [{ dnca_tot_amt: "0", tot_evlu_amt: "350000" }] });
+      }
+      return json({ error: `unexpected ${url}` }, 404);
+    };
+    const makeSender = () => {
+      const fetch = async (url, init) => { calls.push({ url, init }); return responder(url, init); };
+      const handler = createHandler(db, createSettings({ db, fetch, secrets, now: () => NOW }));
+      return async (path, method = "GET", body) => {
+        const response = await handler(new Request(`http://127.0.0.1:4317${path}`, { method, headers: method === "GET" ? {} : { "content-type": "application/json" }, body: method === "GET" ? undefined : JSON.stringify(body ?? {}) }));
+        return { status: response.status, body: await response.json() };
+      };
+    };
+
+    const send1 = makeSender();
+    expect((await send1("/api/settings/kis/test", "POST", kisInput)).status).toBe(200);
+    expect(tokenSeq).toBe(1);
+
+    // 서버 재시작 시뮬레이션(새 createSettings 인스턴스, 메모리 비어있음) → 캐시 토큰 재사용(재발급 0회!)
+    const send2 = makeSender();
+    expect((await send2("/api/settings/kis/sync", "POST", {})).status).toBe(200);
+    expect(tokenSeq).toBe(1);
+
+    // 외부 만료(EGW00123) + 일시 오류 상태(status='error') 강제 후 sync-all → 자동 재발급(tok_2) + 1회 재시도 + connected 복구!
+    activeToken = "expired_externally";
+    db.query("UPDATE broker_connections SET status='error', message='일시 오류' WHERE broker='kis'").run();
+    const recovered = await send2("/api/settings/sync-all", "POST", {});
+    expect(recovered.status).toBe(200);
+    expect(recovered.body.okCount).toBe(1);
+    expect(tokenSeq).toBe(2);
+    const connAfter = (await send2("/api/settings")).body.brokers[0].connection;
+    expect(connAfter.status).toBe("connected");
+    expect(connAfter.message).toBeNull();
   });
 });

@@ -2020,7 +2020,7 @@ function brokerCard(b) {
         ? `<button type="button" class="button check-button${c.status === "error" ? " primary" : ""}" data-check="${b.id}">다시 확인</button><button type="button" class="button" data-connect="${b.id}">키 변경</button><button type="button" class="button danger" data-disconnect="${b.id}">연결 해제</button>`
         : `<button type="button" class="button primary" data-connect="${b.id}">연결하기</button><button type="button" class="button" data-guide="${b.id}">발급 방법 보기</button>`}
     </div>
-    ${c.status === "connected"
+    ${connected
       ? `<button type="button" class="button primary sync-button" data-sync="${b.id}">잔고 데이터 가져오기</button>`
       : `<button type="button" class="button sync-button" disabled>연결 후 데이터 가져오기 가능</button>`}
   </section>`;

@@ -237,7 +237,7 @@ export function state(db) {
     return {...h,faceValue:i.faceValue,couponRate:i.couponRate,maturityDate:i.maturityDate,nextCouponDate:schedule[0]?.date,schedule};
   });
   const latestFxRows = fxRates.filter(f=>f.date===asOf);
-  const connectedBrokers = db.query("SELECT count(*) n FROM broker_connections WHERE status='connected'").get()?.n || 0;
+  const connectedBrokers = db.query("SELECT count(*) n FROM broker_connections").get()?.n || 0;
   const apiExecutions = db.query("SELECT * FROM api_executions ORDER BY date DESC, id DESC LIMIT 500").all();
   const cashAccounts = all(db, "cash_accounts");
   const cashHoldings = valueCashAccounts(cashAccounts, asOf, lastFx);

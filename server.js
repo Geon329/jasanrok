@@ -55,11 +55,29 @@ export function createHandler(db, settings) {
 }
 if(import.meta.main) {
   const db = openDb();
+  const settings = createSettings({db});
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: Number(process.env.PORT || 4317),
     maxRequestBodySize: 1100000,
-    fetch: createHandler(db, createSettings({db}))
+    fetch: createHandler(db, settings)
   });
+  let bgRunning = false, lastBgAttempt = 0;
+  const runBgSync = async () => {
+    if (bgRunning) return;
+    const st = state(db);
+    const mins = Number(st.autoSyncMinutes || 0);
+    if (st.dataMode !== "live" || mins <= 0 || !(st.connectedBrokers > 0)) return;
+    const intervalMs = mins * 60 * 1000;
+    const lastSynced = st.syncedAt ? Date.parse(st.syncedAt) : 0;
+    const nowMs = Date.now();
+    if (nowMs - lastSynced < intervalMs) return;
+    if (nowMs - lastBgAttempt < Math.max(intervalMs, 5 * 60 * 1000)) return;
+    bgRunning = true;
+    lastBgAttempt = nowMs;
+    try { await settings.syncAll(); } catch {} finally { bgRunning = false; }
+  };
+  setTimeout(runBgSync, 5000);
+  setInterval(runBgSync, 60 * 1000);
   console.log(`READY 자산록 http://127.0.0.1:${server.port}`);
 }

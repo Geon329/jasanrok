@@ -375,27 +375,73 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
     return { response, body, text };
   }
 
-  async function token(id, environment, creds, steps) {
-    const key = tokenKey(id, environment, creds), cached = tokens.get(key);
-    if (cached && cached.expiresAt - now() > REUSE_MARGIN_MS) {
-      steps.push({ label: "접근토큰", detail: "메모리에 있는 토큰을 다시 사용", expiresAt: cached.expiresAt, reused: true });
-      return cached.token;
+  async function persistToken(id, key, issued) {
+    try { await secrets.set({ service: SERVICE, name: `token:${id}`, value: JSON.stringify({ key, ...issued }) }); } catch {}
+  }
+  async function loadPersistedToken(id, key) {
+    try {
+      const saved = JSON.parse(await secrets.get({ service: SERVICE, name: `token:${id}` }) ?? "null");
+      if (saved && saved.key === key && typeof saved.token === "string" && Number(saved.expiresAt) - now() > REUSE_MARGIN_MS) {
+        return { token: saved.token, expiresAt: Number(saved.expiresAt) };
+      }
+    } catch {}
+    return null;
+  }
+  async function clearToken(id, environment, creds) {
+    tokens.delete(tokenKey(id, environment, creds));
+    try { await secrets.delete({ service: SERVICE, name: `token:${id}` }); } catch {}
+  }
+  function isTokenExpired(id, response, body) {
+    if (response.status === 401) return true;
+    if (id === "kis") {
+      const code = String(body?.msg_cd || body?.error_code || "");
+      const msg = String(body?.msg1 || body?.error_description || "");
+      if (code === "EGW00123" || /만료.*token|token.*만료/i.test(msg)) return true;
+    }
+    if (id === "kiwoom" && body?.return_code === 8005) return true;
+    return false;
+  }
+
+  async function token(id, environment, creds, steps, { forceRefresh = false, persist = true } = {}) {
+    const key = tokenKey(id, environment, creds);
+    if (!forceRefresh) {
+      let cached = tokens.get(key);
+      if (!cached || cached.expiresAt - now() <= REUSE_MARGIN_MS) {
+        const persisted = await loadPersistedToken(id, key);
+        if (persisted) { cached = persisted; tokens.set(key, persisted); }
+      }
+      if (cached && cached.expiresAt - now() > REUSE_MARGIN_MS) {
+        steps.push({ label: "접근토큰", detail: "저장된 유효 토큰을 다시 사용", expiresAt: cached.expiresAt, reused: true });
+        return cached.token;
+      }
     }
     const { response, body, text } = await call(tokenRequest(id, environment, creds), "접근토큰 발급");
     const issued = response.ok ? parseToken(id, body, now()) : null;
     if (!issued) throw new BrokerError(`접근토큰 발급 실패 · ${describe(response.status, body, text)}`);
     tokens.set(key, issued);
-    steps.push({ label: "접근토큰 발급", detail: "성공", expiresAt: issued.expiresAt, reused: false });
+    if (persist) await persistToken(id, key, issued);
+    steps.push({ label: "접근토큰 발급", detail: forceRefresh ? "만료 후 자동 재발급 성공" : "성공", expiresAt: issued.expiresAt, reused: false });
     return issued.token;
   }
 
-  async function verify(id, environment, creds) {
+  async function callAuthed(id, environment, creds, accessTokenRef, buildReq, label, steps, persist = true) {
+    let res = await call(buildReq(accessTokenRef.value), label);
+    if (isTokenExpired(id, res.response, res.body)) {
+      await clearToken(id, environment, creds);
+      try {
+        accessTokenRef.value = await token(id, environment, creds, steps, { forceRefresh: true, persist });
+        res = await call(buildReq(accessTokenRef.value), label);
+      } catch {}
+    }
+    return res;
+  }
+
+  async function verify(id, environment, creds, persist = true) {
     const steps = [];
     let accountMasked = maskAccount(creds.cano, creds.productCode);
-    const accessToken = await token(id, environment, creds, steps);
+    const tokRef = { value: await token(id, environment, creds, steps, { persist }) };
     if (id === "kis") {
-      const { response, body, text } = await call(kisBalanceRequest(environment, creds, accessToken), "주식잔고조회");
-      if (response.status === 401) tokens.delete(tokenKey(id, environment, creds));
+      const { response, body, text } = await callAuthed(id, environment, creds, tokRef, t => kisBalanceRequest(environment, creds, t), "주식잔고조회", steps, persist);
       if (!response.ok || body?.rt_cd !== "0") throw new BrokerError(`주식잔고조회 실패 · ${describe(response.status, body, text)}`);
       const rows = Array.isArray(body.output1) ? body.output1.filter(r => Number(r.hldg_qty) > 0) : [];
       const sum = Array.isArray(body.output2) ? body.output2[0] : body.output2;
@@ -404,8 +450,7 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
       if (sum?.tot_evlu_amt !== undefined) parts.push(`총평가금액 ${won(sum.tot_evlu_amt)}`);
       steps.push({ label: "주식잔고조회", detail: parts.join(" · ") });
     } else if (id === "toss") {
-      const { response, body, text } = await call(tossAccountsRequest(accessToken), "계좌 목록 조회");
-      if (response.status === 401) tokens.delete(tokenKey(id, environment, creds));
+      const { response, body, text } = await callAuthed(id, environment, creds, tokRef, t => tossAccountsRequest(t), "계좌 목록 조회", steps, persist);
       if (!response.ok || !Array.isArray(body?.result)) throw new BrokerError(`계좌 목록 조회 실패 · ${describe(response.status, body, text)}`);
       const chosen = body.result.find(a => a.accountType === "BROKERAGE") || body.result[0];
       if (chosen?.accountNo) accountMasked = `****${String(chosen.accountNo).slice(-4)}`;
@@ -447,11 +492,14 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
       return guarded(id, async broker => {
         const { environment, creds } = readInput(broker, raw);
         let verified;
-        try { verified = await verify(id, environment, creds); }
+        try { verified = await verify(id, environment, creds, false); }
         catch (e) { throw new Error(scrub(e.message, creds)); }
         try { await secrets.set({ service: SERVICE, name: `broker:${id}`, value: JSON.stringify(creds) }); }
         catch (e) { throw new Error(scrub(`연결은 확인했지만 키를 자격 증명 관리자에 저장하지 못했습니다 · ${e.message}`, creds)); }
-        for (const key of tokens.keys()) if (key.startsWith(`${id}:`) && key !== tokenKey(id, environment, creds)) tokens.delete(key);
+        const activeKey = tokenKey(id, environment, creds);
+        for (const key of tokens.keys()) if (key.startsWith(`${id}:`) && key !== activeKey) tokens.delete(key);
+        const activeTok = tokens.get(activeKey);
+        if (activeTok) await persistToken(id, activeKey, activeTok);
         saveRow(id, environment, verified.accountMasked, "connected", null);
         return { connection: connection(rowOf(id)), steps: verified.steps };
       });
@@ -482,6 +530,7 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
       return guarded(id, async () => {
         try { await secrets.delete({ service: SERVICE, name: `broker:${id}` }); }
         catch (e) { throw new Error(`자격 증명 관리자에서 키를 지우지 못했습니다 · ${e.message}`); }
+        try { await secrets.delete({ service: SERVICE, name: `token:${id}` }); } catch {}
         for (const key of tokens.keys()) if (key.startsWith(`${id}:`)) tokens.delete(key);
         db.query("DELETE FROM broker_connections WHERE broker=?").run(id);
         return { connection: connection(null) };
@@ -500,7 +549,7 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
         }
         const steps = [];
         try {
-          const accessToken = await token(id, row.environment, creds, steps);
+          const tokRef = { value: await token(id, row.environment, creds, steps) };
           const items = [];
           const cashItems = [];
           let accountLabel = `API ${ENVIRONMENTS[row.environment]}`;
@@ -510,8 +559,7 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
             accountLabel = `API ${ENVIRONMENTS[row.environment]} (${maskAccount(creds.cano, creds.productCode)})`;
             let fk = "", nk = "", trCont = "";
             for (let page = 0; page < 5; page++) {
-              const { response, body, text } = await call(kisBalanceRequest(row.environment, creds, accessToken, fk, nk, trCont), "주식잔고조회");
-              if (response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+              const { response, body, text } = await callAuthed(id, row.environment, creds, tokRef, t => kisBalanceRequest(row.environment, creds, t, fk, nk, trCont), "주식잔고조회", steps);
               if (!response.ok || body?.rt_cd !== "0") throw new BrokerError(`주식잔고조회 실패 · ${describe(response.status, body, text)}`);
               if (page === 0) {
                 const sum = Array.isArray(body.output2) ? body.output2[0] : body.output2;
@@ -546,8 +594,7 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
               trCont = "N";
             }
           } else if (id === "kiwoom") {
-            const { response, body, text } = await call(kiwoomBalanceRequest(row.environment, accessToken), "계좌평가잔고조회");
-            if (response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+            const { response, body, text } = await callAuthed(id, row.environment, creds, tokRef, t => kiwoomBalanceRequest(row.environment, t), "계좌평가잔고조회", steps);
             if (!response.ok || (body?.return_code !== undefined && body.return_code !== 0)) {
               throw new BrokerError(`계좌평가잔고조회 실패 · ${describe(response.status, body, text)}`);
             }
@@ -582,16 +629,14 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
               }
             }
           } else if (id === "nh") {
-            const acctRes = await call(nhAccountListRequest(row.environment, accessToken), "계좌목록조회");
-            if (acctRes.response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+            const acctRes = await callAuthed(id, row.environment, creds, tokRef, t => nhAccountListRequest(row.environment, t), "계좌목록조회", steps);
             if (!acctRes.response.ok || !Array.isArray(acctRes.body?.Output_0)) {
               throw new BrokerError(`계좌목록조회 실패 · ${describe(acctRes.response.status, acctRes.body, acctRes.text)}`);
             }
             const wantTypes = row.environment === "mock" ? ["03"] : ["01", "02"];
             const chosen = acctRes.body.Output_0.find(a => wantTypes.includes(String(a.acct_type))) || acctRes.body.Output_0[0];
             if (!chosen?.acct_no) throw new BrokerError("조회 가능한 NH 계좌를 찾지 못했습니다.");
-            const balRes = await call(nhBalanceRequest(row.environment, accessToken, chosen.acct_no), "국내주식잔고조회");
-            if (balRes.response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+            const balRes = await callAuthed(id, row.environment, creds, tokRef, t => nhBalanceRequest(row.environment, t, chosen.acct_no), "국내주식잔고조회", steps);
             if (!balRes.response.ok || !Array.isArray(balRes.body?.Output_1)) {
               throw new BrokerError(`국내주식잔고조회 실패 · ${describe(balRes.response.status, balRes.body, balRes.text)}`);
             }
@@ -623,22 +668,20 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
               }
             }
           } else if (id === "toss") {
-            const acctRes = await call(tossAccountsRequest(accessToken), "계좌 목록 조회");
-            if (acctRes.response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+            const acctRes = await callAuthed(id, row.environment, creds, tokRef, t => tossAccountsRequest(t), "계좌 목록 조회", steps);
             if (!acctRes.response.ok || !Array.isArray(acctRes.body?.result)) {
               throw new BrokerError(`계좌 목록 조회 실패 · ${describe(acctRes.response.status, acctRes.body, acctRes.text)}`);
             }
             const chosen = acctRes.body.result.find(a => a.accountType === "BROKERAGE") || acctRes.body.result[0];
             if (!chosen?.accountSeq) throw new BrokerError("조회 가능한 토스증권 계좌를 찾지 못했습니다.");
-            const holdRes = await call(tossHoldingsRequest(accessToken, chosen.accountSeq), "보유 주식 조회");
-            if (holdRes.response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+            const holdRes = await callAuthed(id, row.environment, creds, tokRef, t => tossHoldingsRequest(t, chosen.accountSeq), "보유 주식 조회", steps);
             if (!holdRes.response.ok || !holdRes.body?.result) {
               throw new BrokerError(`보유 주식 조회 실패 · ${describe(holdRes.response.status, holdRes.body, holdRes.text)}`);
             }
             const rawItems = Array.isArray(holdRes.body.result.items) ? holdRes.body.result.items : [];
             let usdRate = 1430;
             try {
-              const fxRes = await call(tossExchangeRateRequest(accessToken), "환율 조회");
+              const fxRes = await callAuthed(id, row.environment, creds, tokRef, t => tossExchangeRateRequest(t), "환율 조회", steps);
               const parsedRate = Number(fxRes.body?.result?.rate || fxRes.body?.result?.midRate);
               if (fxRes.response.ok && parsedRate > 0) {
                 usdRate = parsedRate;
@@ -653,7 +696,7 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
             accountLabel = `API 실전 (${maskedToss})`;
             for (const cur of ["KRW", "USD"]) {
               try {
-                const bpRes = await call(tossBuyingPowerRequest(accessToken, chosen.accountSeq, cur), "매수가능금액 조회");
+                const bpRes = await callAuthed(id, row.environment, creds, tokRef, t => tossBuyingPowerRequest(t, chosen.accountSeq, cur), "매수가능금액 조회", steps);
                 if (bpRes.response.ok) {
                   const rawBp = [bpRes.body?.result?.cashBuyingPower, bpRes.body?.result?.deposit, bpRes.body?.result?.amount].find(v => v !== undefined && v !== null && String(v).trim() !== "" && Number.isFinite(Number(v)));
                   if (rawBp !== undefined) {
@@ -706,7 +749,7 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
       });
     },
     async syncAll() {
-      const rows = db.query("SELECT broker FROM broker_connections WHERE status='connected'").all();
+      const rows = db.query("SELECT broker FROM broker_connections").all();
       if (!rows.length) throw new Error("연결된 증권사가 없습니다. 설정에서 먼저 증권사를 연결하세요.");
       const { autoTradeSync } = getTradeSyncConfig(db);
       const { autoDividendSync } = getDividendSyncConfig(db);
@@ -758,7 +801,7 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
         const ymdToIso = s => { const d = String(s || "").replace(/\D/g, ""); return d.length >= 8 ? `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}` : ""; };
         const steps = [];
         try {
-          const accessToken = await token(id, row.environment, creds, steps);
+          const tokRef = { value: await token(id, row.environment, creds, steps) };
           const rows = [];
           let accountLabel = `API ${ENVIRONMENTS[row.environment]}`;
 
@@ -766,8 +809,7 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
             accountLabel = `API ${ENVIRONMENTS[row.environment]} (${maskAccount(creds.cano, creds.productCode)})`;
             let fk = "", nk = "", trCont = "";
             for (let page = 0; page < 5; page++) {
-              const { response, body, text } = await call(kisExecutionsRequest(row.environment, creds, accessToken, startYmd, endYmd, fk, nk, trCont), "체결내역조회");
-              if (response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+              const { response, body, text } = await callAuthed(id, row.environment, creds, tokRef, t => kisExecutionsRequest(row.environment, creds, t, startYmd, endYmd, fk, nk, trCont), "체결내역조회", steps);
               if (!response.ok || body?.rt_cd !== "0") throw new BrokerError(`체결내역조회 실패 · ${describe(response.status, body, text)}`);
               for (const r of (Array.isArray(body.output1) ? body.output1 : [])) {
                 const qty = Number(r.tot_ccld_qty);
@@ -797,8 +839,7 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
               trCont = "N";
             }
           } else if (id === "kiwoom") {
-            const { response, body, text } = await call(kiwoomExecutionsRequest(row.environment, accessToken, startYmd, endYmd), "위탁종합거래내역조회");
-            if (response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+            const { response, body, text } = await callAuthed(id, row.environment, creds, tokRef, t => kiwoomExecutionsRequest(row.environment, t, startYmd, endYmd), "위탁종합거래내역조회", steps);
             if (!response.ok || (body?.return_code !== undefined && body.return_code !== 0)) {
               throw new BrokerError(`위탁종합거래내역조회 실패 · ${describe(response.status, body, text)}`);
             }
@@ -826,16 +867,14 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
               }
             }
           } else if (id === "nh") {
-            const acctRes = await call(nhAccountListRequest(row.environment, accessToken), "계좌목록조회");
-            if (acctRes.response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+            const acctRes = await callAuthed(id, row.environment, creds, tokRef, t => nhAccountListRequest(row.environment, t), "계좌목록조회", steps);
             if (!acctRes.response.ok || !Array.isArray(acctRes.body?.Output_0)) {
               throw new BrokerError(`계좌목록조회 실패 · ${describe(acctRes.response.status, acctRes.body, acctRes.text)}`);
             }
             const wantTypes = row.environment === "mock" ? ["03"] : ["01", "02"];
             const chosen = acctRes.body.Output_0.find(a => wantTypes.includes(String(a.acct_type))) || acctRes.body.Output_0[0];
             if (!chosen?.acct_no) throw new BrokerError("조회 가능한 NH 계좌를 찾지 못했습니다.");
-            const trRes = await call(nhExecutionsRequest(row.environment, accessToken, chosen.acct_no, startYmd, endYmd), "종합거래내역조회");
-            if (trRes.response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+            const trRes = await callAuthed(id, row.environment, creds, tokRef, t => nhExecutionsRequest(row.environment, t, chosen.acct_no, startYmd, endYmd), "종합거래내역조회", steps);
             if (!trRes.response.ok) throw new BrokerError(`종합거래내역조회 실패 · ${describe(trRes.response.status, trRes.body, trRes.text)}`);
             const maskedNh = chosen.acct_no.length >= 4 ? `****${chosen.acct_no.slice(-4)}` : "API";
             accountLabel = `API ${ENVIRONMENTS[row.environment]} (${maskedNh})`;
@@ -863,15 +902,13 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
               }
             }
           } else if (id === "toss") {
-            const acctRes = await call(tossAccountsRequest(accessToken), "계좌 목록 조회");
-            if (acctRes.response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+            const acctRes = await callAuthed(id, row.environment, creds, tokRef, t => tossAccountsRequest(t), "계좌 목록 조회", steps);
             if (!acctRes.response.ok || !Array.isArray(acctRes.body?.result)) {
               throw new BrokerError(`계좌 목록 조회 실패 · ${describe(acctRes.response.status, acctRes.body, acctRes.text)}`);
             }
             const chosen = acctRes.body.result.find(a => a.accountType === "BROKERAGE") || acctRes.body.result[0];
             if (!chosen?.accountSeq) throw new BrokerError("조회 가능한 토스증권 계좌를 찾지 못했습니다.");
-            const txRes = await call(tossTransactionsRequest(accessToken, chosen.accountSeq, startIso, endIso), "거래내역 조회");
-            if (txRes.response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+            const txRes = await callAuthed(id, row.environment, creds, tokRef, t => tossTransactionsRequest(t, chosen.accountSeq, startIso, endIso), "거래내역 조회", steps);
             if (!txRes.response.ok || !txRes.body?.result) {
               throw new BrokerError(`거래내역 조회 실패 · ${describe(txRes.response.status, txRes.body, txRes.text)}`);
             }
@@ -918,7 +955,7 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
       });
     },
     async syncTradesAll() {
-      const rows = db.query("SELECT broker FROM broker_connections WHERE status='connected'").all();
+      const rows = db.query("SELECT broker FROM broker_connections").all();
       if (!rows.length) throw new Error("연결된 증권사가 없습니다. 설정에서 먼저 증권사를 연결하세요.");
       const results = [];
       let totalInserted = 0, totalBuy = 0, totalSell = 0;
@@ -961,7 +998,7 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
         const ymdToIso = s => { const d = String(s || "").replace(/\D/g, ""); return d.length >= 8 ? `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}` : ""; };
         const steps = [];
         try {
-          const accessToken = await token(id, row.environment, creds, steps);
+          const tokRef = { value: await token(id, row.environment, creds, steps) };
           const rows = [];
           let accountLabel = `API ${ENVIRONMENTS[row.environment]}`;
 
@@ -969,8 +1006,7 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
             accountLabel = `API ${ENVIRONMENTS[row.environment]} (${maskAccount(creds.cano, creds.productCode)})`;
             let fk = "", nk = "", trCont = "";
             for (let page = 0; page < 5; page++) {
-              const { response, body, text } = await call(kisPeriodRightsRequest(creds, accessToken, startYmd, endYmd, fk, nk, trCont), "기간별권리현황조회");
-              if (response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+              const { response, body, text } = await callAuthed(id, row.environment, creds, tokRef, t => kisPeriodRightsRequest(creds, t, startYmd, endYmd, fk, nk, trCont), "기간별권리현황조회", steps);
               if (!response.ok || body?.rt_cd !== "0") throw new BrokerError(`배당 권리현황 조회 실패 · ${describe(response.status, body, text)}`);
               const list = Array.isArray(body.output) ? body.output : Array.isArray(body.output1) ? body.output1 : [];
               for (const r of list) {
@@ -998,16 +1034,14 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
               trCont = "N";
             }
           } else if (id === "nh") {
-            const acctRes = await call(nhAccountListRequest(row.environment, accessToken), "계좌목록조회");
-            if (acctRes.response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+            const acctRes = await callAuthed(id, row.environment, creds, tokRef, t => nhAccountListRequest(row.environment, t), "계좌목록조회", steps);
             if (!acctRes.response.ok || !Array.isArray(acctRes.body?.Output_0)) {
               throw new BrokerError(`계좌목록조회 실패 · ${describe(acctRes.response.status, acctRes.body, acctRes.text)}`);
             }
             const wantTypes = row.environment === "mock" ? ["03"] : ["01", "02"];
             const chosen = acctRes.body.Output_0.find(a => wantTypes.includes(String(a.acct_type))) || acctRes.body.Output_0[0];
             if (!chosen?.acct_no) throw new BrokerError("조회 가능한 NH 계좌를 찾지 못했습니다.");
-            const divRes = await call(nhRightsHeldRequest(row.environment, accessToken, chosen.acct_no, startYmd), "권리보유현황조회");
-            if (divRes.response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+            const divRes = await callAuthed(id, row.environment, creds, tokRef, t => nhRightsHeldRequest(row.environment, t, chosen.acct_no, startYmd), "권리보유현황조회", steps);
             if (!divRes.response.ok) throw new BrokerError(`배당 권리현황 조회 실패 · ${describe(divRes.response.status, divRes.body, divRes.text)}`);
             const maskedNh = chosen.acct_no.length >= 4 ? `****${chosen.acct_no.slice(-4)}` : "API";
             accountLabel = `API ${ENVIRONMENTS[row.environment]} (${maskedNh})`;
@@ -1031,15 +1065,13 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
               }
             }
           } else if (id === "toss") {
-            const acctRes = await call(tossAccountsRequest(accessToken), "계좌 목록 조회");
-            if (acctRes.response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+            const acctRes = await callAuthed(id, row.environment, creds, tokRef, t => tossAccountsRequest(t), "계좌 목록 조회", steps);
             if (!acctRes.response.ok || !Array.isArray(acctRes.body?.result)) {
               throw new BrokerError(`계좌 목록 조회 실패 · ${describe(acctRes.response.status, acctRes.body, acctRes.text)}`);
             }
             const chosen = acctRes.body.result.find(a => a.accountType === "BROKERAGE") || acctRes.body.result[0];
             if (!chosen?.accountSeq) throw new BrokerError("조회 가능한 토스증권 계좌를 찾지 못했습니다.");
-            const txRes = await call(tossDividendsRequest(accessToken, chosen.accountSeq, startIso, endIso), "배당 내역 조회");
-            if (txRes.response.status === 401) tokens.delete(tokenKey(id, row.environment, creds));
+            const txRes = await callAuthed(id, row.environment, creds, tokRef, t => tossDividendsRequest(t, chosen.accountSeq, startIso, endIso), "배당 내역 조회", steps);
             if (!txRes.response.ok || !txRes.body?.result) {
               throw new BrokerError(`배당 내역 조회 실패 · ${describe(txRes.response.status, txRes.body, txRes.text)}`);
             }
@@ -1090,7 +1122,7 @@ export function createSettings({ db, fetch: fetchImpl = globalThis.fetch, secret
       });
     },
     async syncDividendsAll() {
-      const rows = db.query("SELECT broker FROM broker_connections WHERE status='connected'").all();
+      const rows = db.query("SELECT broker FROM broker_connections").all();
       if (!rows.length) throw new Error("연결된 증권사가 없습니다. 설정에서 먼저 증권사를 연결하세요.");
       const results = [];
       let totalInserted = 0, totalNetKrw = 0;
