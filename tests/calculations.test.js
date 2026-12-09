@@ -1,6 +1,6 @@
 import { test, expect, describe, beforeAll, afterAll } from "bun:test";
-import { positions, valuePositions, totals, parseCsv, calculateSavingsPreview, valueCashAccounts, cashTotals } from "../calculations.js";
-import { openDb, state, validate, mutate, importCsv, previewCsv, seed, AS_OF } from "../db.js";
+import { positions, valuePositions, totals, parseCsv, calculateSavingsPreview, valueCashAccounts, cashTotals, buildCalendarEvents } from "../calculations.js";
+import { openDb, state, validate, mutate, importCsv, previewCsv, seed, syncBrokerHoldings, upsertBrokerExecutions, AS_OF } from "../db.js";
 
 const trade=(id,side,quantity,price,fee=0,fxRate=1)=>({id,accountId:1,instrumentId:1,date:`2026-01-${String(id).padStart(2,"0")}`,side,quantity,price,fee,fxRate});
 describe("이동평균·손익",()=>{
@@ -181,6 +181,51 @@ describe("현금 · 예·적금 계산 및 SQLite 원장", () => {
 
     seed(db);
     expect(state(db).cashHoldings).toHaveLength(6);
+    db.close();
+  });
+
+  test("자산 캘린더: 거래·배당·예적금 가입/납입/만기·채권 이자/만기 이벤트 통합 생성", () => {
+    const db = openDb(":memory:");
+    const s = state(db);
+    const events = buildCalendarEvents(s);
+    const categories = new Set(events.map(e => e.category));
+    expect(categories).toEqual(new Set(["trade", "dividend", "savings", "maturity", "bond"]));
+
+    // 예·적금 만기 3건 (2027-03-15, 2027-04-10, 2027-07-01)
+    const maturities = events.filter(e => e.category === "maturity");
+    expect(maturities.map(e => e.date)).toEqual(["2027-03-15", "2027-04-10", "2027-07-01"]);
+
+    // 2026-12-10: 카카오뱅크 적금 9회차 납입(1,000,000원) + 국고채 이자(390,000원)
+    const dec10 = events.filter(e => e.date === "2026-12-10");
+    expect(dec10).toHaveLength(2);
+    const bondCpn = dec10.find(e => e.subtype === "bond_coupon");
+    const savPay = dec10.find(e => e.subtype === "installment_pay");
+    expect(bondCpn?.amountKrw).toBeCloseTo(390000, 5);
+    expect(savPay?.amountKrw).toBeCloseTo(1000000, 5);
+
+    // 채권 만기 상환 이벤트 포함 (2028-06-10, 2028-11-15)
+    const bondMats = events.filter(e => e.subtype === "bond_maturity");
+    expect(bondMats.map(e => e.date)).toEqual(["2028-06-10", "2028-11-15"]);
+
+    // live 모드에서는 API 스냅샷 계좌의 trades 대신 apiExecutions만 거래 이벤트로 표시
+    syncBrokerHoldings(db, {
+      brokerName: "토스증권",
+      accountName: "API 실전 (****8901)",
+      items: [{ symbol: "005930", name: "삼성전자", quantity: 10, avgPrice: 65000, currentPrice: 70000, currency: "KRW", fxRate: 1 }],
+      asOf: "2026-12-08",
+      syncedAt: "2026-12-08T01:00:00Z"
+    });
+    upsertBrokerExecutions(db, {
+      broker: "toss",
+      brokerName: "토스증권",
+      accountName: "API 실전 (****8901)",
+      rows: [{ externalId: "t1", date: "2026-12-08", side: "buy", symbol: "005930", name: "삼성전자", quantity: 2, price: 70000, fee: 0, currency: "KRW", fxRate: 1 }],
+      syncedAt: "2026-12-08T01:00:00Z"
+    });
+    const liveEvents = buildCalendarEvents(state(db));
+    const liveTrades = liveEvents.filter(e => e.category === "trade");
+    expect(liveTrades).toHaveLength(1);
+    expect(liveTrades[0].id).toMatch(/^exec:/);
     db.close();
   });
 });

@@ -1,4 +1,4 @@
-import { calculateSavingsPreview, addMonthsClamped, TAX_RATES } from "./calculations.js";
+import { calculateSavingsPreview, addMonthsClamped, TAX_RATES, buildCalendarEvents } from "./calculations.js";
 
 const $ = s => document.querySelector(s);
 const $$ = s => document.querySelectorAll(s);
@@ -18,10 +18,11 @@ const assetColorVar = name => {
 
 const paths = {
   dashboard: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
+  calendar: '<rect x="3" y="4" width="18" height="17" rx="2.5"/><path d="M3 9.5h18M8 2.5v3M16 2.5v3M8 13.5h.01M12 13.5h.01M16 13.5h.01M8 17h.01M12 17h.01"/>',
   banking: '<rect x="3" y="6" width="18" height="13" rx="2.5"/><path d="M3 10.5h18M15.5 14.5h3"/>',
   trades: '<path d="M8 3 4 7l4 4M4 7h16M16 21l4-4-4-4M20 17H4"/>',
   trend: '<path d="M3 3v18h18M7 14l4-4 4 3 6-8"/>',
-  dividends: '<rect x="3" y="5" width="18" height="15" rx="2"/><path d="M3 10h18M16 3v4M8 3v4M8 15h3"/>',
+  dividends: '<circle cx="12" cy="12" r="9"/><path d="M14.8 9.5a3 3 0 0 0-5.6 1c0 2 3 2.2 3 4.2a2.8 2.8 0 0 1-5.4.8M12 6.5v1.3M12 16.2v1.3"/>',
   bonds: '<rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 7h6M9 11h6M9 15h2"/>',
   import: '<path d="M12 3v12m-4-4 4 4 4-4M4 15v5h16v-5"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
@@ -64,6 +65,7 @@ syncThemeButtons();
 /* Routes & Top Floating Pill Navigation */
 const routes = {
   dashboard: "대시보드",
+  calendar: "자산 캘린더",
   banking: "현금 · 예·적금",
   trend: "자산 트렌드",
   dividends: "배당",
@@ -74,6 +76,7 @@ const routes = {
 };
 const primaryNav = [
   { key: "dashboard", label: "대시보드", mobileLabel: "홈" },
+  { key: "calendar", label: "캘린더", mobileLabel: "캘린더" },
   { key: "banking", label: "예·적금", mobileLabel: "예적금" },
   { key: "trend", label: "트렌드", mobileLabel: "트렌드" },
   { key: "dividends", label: "배당", mobileLabel: "배당" },
@@ -100,7 +103,7 @@ if (mobileTabbar) {
 /* State */
 let settings = null, settingsError = "", settingsSeq = 0;
 const checkResults = {};
-let data, loading = false, syncingAll = false, syncingTrades = false, syncingDividends = false, autoSyncTimer = null, initialAutoSynced = false, route = "dashboard", lastRenderedRoute = "", range = "6M", trendMobileMetric = "value", allocationMode = "broker", selectedAssetClass = null, holdingsSort = "default", dividendMode = "net", dividendYear = "2026", bankingFilter = "all", mobileFiltersOpen = false, preview = null, csvText = "";
+let data, loading = false, syncingAll = false, syncingTrades = false, syncingDividends = false, autoSyncTimer = null, initialAutoSynced = false, route = "dashboard", lastRenderedRoute = "", range = "6M", trendMobileMetric = "value", allocationMode = "broker", selectedAssetClass = null, holdingsSort = "default", dividendMode = "net", dividendYear = "2026", bankingFilter = "all", calMonth = "", calSelectedDate = "", calFilter = "all", calOpenYears = null, calOpenMonths = null, mobileFiltersOpen = false, preview = null, csvText = "";
 const filters = { broker: "", account: "", instrument: "", side: "", from: "", to: "" };
 const content = $("#content"), editor = $("#editor");
 const shortTime = value => {
@@ -256,8 +259,8 @@ async function load() {
 const account = id => data.accounts.find(a => a.id === id);
 const instrument = id => data.instruments.find(i => i.id === id);
 const accountName = id => `${account(id).broker} · ${account(id).name}`;
-function pageHead(title, subtitle, action = "") {
-  return `<div class="page-head"><div><h1>${title}</h1><p>${subtitle}</p></div>${action}</div>`;
+function pageHead(title, subtitle = "", action = "") {
+  return `<div class="page-head"><div><h1>${title}</h1>${subtitle ? `<p>${subtitle}</p>` : ""}</div>${action}</div>`;
 }
 function addButton(kind) {
   const label = kind === "trades" ? "거래 추가" : kind === "dividends" ? "배당 추가" : "계좌 · 예적금 추가";
@@ -299,7 +302,7 @@ function render() {
 
   const routeChanged = lastRenderedRoute !== route;
   lastRenderedRoute = route;
-  content.innerHTML = ({ dashboard, banking: bankingPage, trades: tradePage, trend: trendPage, dividends: dividendPage, bonds: bondPage, import: importPage, settings: settingsPage }[route])();
+  content.innerHTML = ({ dashboard, calendar: calendarPage, banking: bankingPage, trades: tradePage, trend: trendPage, dividends: dividendPage, bonds: bondPage, import: importPage, settings: settingsPage }[route])();
   if (routeChanged) {
     content.classList.remove("page-enter");
     void content.offsetWidth;
@@ -428,6 +431,12 @@ function assetDetailPanelMarkup(className, animateEnter = false) {
   </section>`;
 }
 
+function allocationHintText(isOpen) {
+  const mobile = innerWidth <= 760;
+  if (isOpen) return mobile ? "다시 터치하면 닫힙니다" : "다시 클릭하면 닫힙니다";
+  return mobile ? "항목 터치하여 상세 품목 확인" : "항목 클릭 시 상세 품목 보기";
+}
+
 function dashboard() {
   const s = data.summary;
   const b = data.banking || { totalBalanceKrw: 0, liquidCashKrw: 0, savingsKrw: 0, expectedInterestNetKrw: 0, netWorthKrw: s.valueKrw };
@@ -545,11 +554,11 @@ function dashboard() {
       <section class="panel" id="allocation-panel">
         <div class="section-head">
           <h2>자산 구성</h2>
-          <span class="small muted" id="allocation-hint">${selectedAssetClass ? "다시 클릭하면 닫힙니다" : "항목 클릭 시 상세 품목 보기"}</span>
+          <span class="small muted" id="allocation-hint">${allocationHintText(Boolean(selectedAssetClass))}</span>
         </div>
         <div class="allocation" id="allocation-widget">
           <div class="donut">
-            <svg viewBox="0 0 196 196" role="img" aria-label="자산 유형별 비중. 오른쪽 범례를 클릭해 구성 품목을 확인할 수 있습니다.">${arcs}</svg>
+            <svg viewBox="0 0 196 196" role="img" aria-label="자산 유형별 비중. 항목을 선택해 구성 품목을 확인할 수 있습니다.">${arcs}</svg>
             <div class="donut-center" id="donut-center">${donutDefaultCenterHtml}</div>
           </div>
           <ul class="legend">
@@ -688,7 +697,7 @@ function toggleAssetClassDetail(rawClass) {
       li.classList.toggle("is-selected", isSel);
       li.setAttribute("aria-pressed", String(isSel));
     });
-    if (hint) hint.textContent = next ? "다시 클릭하면 닫힙니다" : "항목 클릭 시 상세 품목 보기";
+    if (hint) hint.textContent = allocationHintText(Boolean(next));
     applyDonutHighlight(null);
   };
 
@@ -823,6 +832,277 @@ function holdingsTable() {
       <td class="num">${num(h.dividendNetKrw)}<span class="secondary">세후 KRW</span></td>
     </tr>`;
   }).join(""), "보유종목 표", "holdings-desktop");
+}
+
+/* Calendar */
+function shiftYearMonth(ym, delta) {
+  const [y, m] = ym.split("-").map(Number);
+  const total = y * 12 + (m - 1) + delta;
+  return `${Math.floor(total / 12)}-${String((total % 12) + 1).padStart(2, "0")}`;
+}
+function weekdayKo(ymd) {
+  return ["일", "월", "화", "수", "목", "금", "토"][new Date(`${ymd}T00:00:00Z`).getUTCDay()];
+}
+function relativeDayText(ymd, asOf) {
+  if (ymd === asOf) return "기준일";
+  const diff = Math.round((Date.parse(`${ymd}T00:00:00Z`) - Date.parse(`${asOf}T00:00:00Z`)) / 86400000);
+  return diff > 0 ? `D-${diff}` : `${Math.abs(diff)}일 전`;
+}
+function calendarEventsFiltered() {
+  const all = buildCalendarEvents(data);
+  const filtered = calFilter === "all" ? all : all.filter(e => e.category === calFilter);
+  return { all, filtered };
+}
+function ensureCalendarSelection(filtered) {
+  if (!/^\d{4}-\d{2}$/.test(calMonth)) calMonth = data.asOf.slice(0, 7);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(calSelectedDate)) {
+    calSelectedDate = data.asOf;
+  }
+  if (!calSelectedDate.startsWith(calMonth)) {
+    const firstInMonth = filtered.find(e => e.date.startsWith(calMonth));
+    calSelectedDate = data.asOf.startsWith(calMonth) ? data.asOf : (firstInMonth ? firstInMonth.date : `${calMonth}-01`);
+  }
+}
+function setCalendarMonth(nextYm, preferredDate = "") {
+  calMonth = nextYm;
+  const { filtered } = calendarEventsFiltered();
+  if (preferredDate && preferredDate.startsWith(nextYm)) {
+    calSelectedDate = preferredDate;
+  } else if (data.asOf.startsWith(nextYm)) {
+    calSelectedDate = data.asOf;
+  } else {
+    const firstInMonth = filtered.find(e => e.date.startsWith(nextYm));
+    calSelectedDate = firstInMonth ? firstInMonth.date : `${nextYm}-01`;
+  }
+}
+function shortChipTitle(ev) {
+  const stripped = ev.title
+    .replace(/\s*\(\d+\/\d+회\)$/, "")
+    .replace(/\s*가입\s*\(\d+\/\d+회\)$/, "")
+    .replace(/\s*(매수|매도|배당금|가입|만기 상환|만기|이자)$/, "")
+    .trim();
+  return `${ev.badge} · ${stripped || ev.title}`;
+}
+function calendarDayDetailMarkup(ymd, eventsByDate) {
+  const dayEvents = eventsByDate.get(ymd) || [];
+  const rel = relativeDayText(ymd, data.asOf);
+  const listHtml = dayEvents.length
+    ? `<div class="cal-day-list">${dayEvents.map(ev => {
+      const sign = ev.direction === "in" ? "+" : "";
+      const amtCls = ev.direction === "in" ? "profit" : "";
+      const linkLabel = ev.category === "trade" ? "거래내역" : ev.category === "dividend" ? "배당" : ev.category === "bond" ? "채권" : "예·적금";
+      return `<div class="cal-event-card">
+        <div class="cal-event-top">
+          <div class="cal-event-badges">
+            <span class="cal-badge is-${ev.subtype || ev.category}">${html(ev.badge)}</span>
+            <span class="badge-pill${ev.status === "done" ? " is-api" : ""}">${ev.status === "done" ? "완료" : "예정"}</span>
+          </div>
+          <strong class="cal-event-amt ${amtCls}">${sign}${won(ev.amountKrw)}</strong>
+        </div>
+        <div class="cal-event-title">${html(ev.title)}</div>
+        <div class="cal-event-sub">${html(ev.subtitle)}</div>
+        <div class="cal-event-foot">
+          <a class="button quiet" href="${ev.link}">${linkLabel} 보기 →</a>
+        </div>
+      </div>`;
+    }).join("")}</div>`
+    : `<div class="cal-day-empty">
+        <p class="muted small">선택한 날짜에 등록된 일정이 없습니다.</p>
+        <div class="actions">
+          <button type="button" class="button quiet" data-add="trades">${icon("plus")}거래 추가</button>
+          <button type="button" class="button quiet" data-add="cash-accounts">${icon("plus")}계좌 · 예적금 추가</button>
+        </div>
+      </div>`;
+
+  return `<div class="cal-day-head">
+      <div>
+        <h3>${dateText(ymd)} (${weekdayKo(ymd)})</h3>
+        <span class="badge-pill${ymd === data.asOf ? " is-deposit" : ""}">${rel}</span>
+      </div>
+      <span class="count-chip">${dayEvents.length}건</span>
+    </div>
+    ${listHtml}`;
+}
+
+function calendarPage() {
+  const { all, filtered } = calendarEventsFiltered();
+  ensureCalendarSelection(filtered);
+
+  const mobile = innerWidth <= 760;
+  const [calY, calM] = calMonth.split("-").map(Number);
+  const eventsByDate = new Map();
+  for (const ev of filtered) {
+    if (!eventsByDate.has(ev.date)) eventsByDate.set(ev.date, []);
+    eventsByDate.get(ev.date).push(ev);
+  }
+
+  const monthEvents = filtered.filter(e => e.date.startsWith(calMonth));
+
+  const yearsFromEvents = all.map(e => Number(e.date.slice(0, 4)));
+  const minYear = Math.min(2021, calY, ...yearsFromEvents);
+  const maxYear = Math.max(2029, calY, ...yearsFromEvents);
+  const yearOptions = Array.from({ length: maxYear - minYear + 1 }, (_, i) => minYear + i);
+
+  const firstDayMs = Date.UTC(calY, calM - 1, 1);
+  const firstDow = new Date(firstDayMs).getUTCDay();
+  const gridStartMs = firstDayMs - firstDow * 86400000;
+  const cells = Array.from({ length: 42 }, (_, idx) => {
+    const d = new Date(gridStartMs + idx * 86400000).toISOString().slice(0, 10);
+    return { date: d, day: Number(d.slice(8, 10)), inMonth: d.startsWith(calMonth), dow: idx % 7 };
+  });
+
+  const filterTabs = [
+    ["all", "전체"],
+    ["trade", "거래"],
+    ["dividend", "배당"],
+    ["savings", "예·적금"],
+    ["maturity", "만기"],
+    ["bond", "채권"]
+  ];
+
+  const upcomingMajor = all.filter(
+    e => e.date > data.asOf && (e.category === "maturity" || e.category === "bond")
+  );
+
+  const upcomingYears = [];
+  for (const ev of upcomingMajor) {
+    const year = ev.date.slice(0, 4);
+    const ym = ev.date.slice(0, 7);
+    let yGroup = upcomingYears.find(g => g.year === year);
+    if (!yGroup) {
+      yGroup = { year, count: 0, totalKrw: 0, months: [] };
+      upcomingYears.push(yGroup);
+    }
+    yGroup.count += 1;
+    yGroup.totalKrw += ev.amountKrw;
+
+    let mGroup = yGroup.months.find(m => m.ym === ym);
+    if (!mGroup) {
+      mGroup = { ym, month: Number(ev.date.slice(5, 7)), count: 0, totalKrw: 0, items: [] };
+      yGroup.months.push(mGroup);
+    }
+    mGroup.count += 1;
+    mGroup.totalKrw += ev.amountKrw;
+    mGroup.items.push(ev);
+  }
+
+  if (upcomingYears.length) {
+    if (!calOpenYears) calOpenYears = new Set([upcomingYears[0].year]);
+    if (!calOpenMonths) calOpenMonths = new Set([upcomingYears[0].months[0].ym]);
+  }
+
+  const todayAction = `<button type="button" class="button" data-cal-today>기준일 (${dateText(data.asOf)})</button>`;
+
+  return pageHead("자산 캘린더", "", todayAction) +
+    `<div class="cal-toolbar">
+      <div class="cal-nav" aria-label="월 이동">
+        <button type="button" class="button cal-step-btn" data-cal-step="-1" aria-label="이전 달">‹</button>
+        <select id="cal-year" class="inline-select" aria-label="조회 연도">
+          ${yearOptions.map(y => `<option value="${y}"${y === calY ? " selected" : ""}>${y}년</option>`).join("")}
+        </select>
+        <select id="cal-month" class="inline-select" aria-label="조회 월">
+          ${Array.from({ length: 12 }, (_, i) => i + 1).map(m => `<option value="${String(m).padStart(2, "0")}"${m === calM ? " selected" : ""}>${m}월</option>`).join("")}
+        </select>
+        <button type="button" class="button cal-step-btn" data-cal-step="1" aria-label="다음 달">›</button>
+      </div>
+      <div class="range" aria-label="일정 종류 필터">
+        ${filterTabs.map(([k, label]) => `<button type="button" data-cal-filter="${k}" aria-pressed="${calFilter === k}">${label}</button>`).join("")}
+      </div>
+    </div>
+    <div class="cal-layout">
+      <section class="panel cal-board" aria-label="${calY}년 ${calM}월 달력">
+        <div class="cal-weekdays" aria-hidden="true">
+          ${["일", "월", "화", "수", "목", "금", "토"].map((d, i) => `<div class="${i === 0 ? "is-sun" : i === 6 ? "is-sat" : ""}">${d}</div>`).join("")}
+        </div>
+        <div class="cal-cells">
+          ${cells.map(cell => {
+            const evs = eventsByDate.get(cell.date) || [];
+            const isSelected = cell.date === calSelectedDate;
+            const isToday = cell.date === data.asOf;
+            const cls = [
+              "cal-cell",
+              cell.inMonth ? "" : "is-outside",
+              isToday ? "is-today" : "",
+              isSelected ? "is-selected" : "",
+              cell.dow === 0 ? "is-sun" : cell.dow === 6 ? "is-sat" : ""
+            ].filter(Boolean).join(" ");
+            const desktopChips = evs.slice(0, 2).map(ev =>
+              `<span class="cal-chip is-${ev.subtype || ev.category}">${html(shortChipTitle(ev))}</span>`
+            ).join("") + (evs.length > 2 ? `<span class="cal-more">+${evs.length - 2}건</span>` : "");
+            const mobileDots = evs.slice(0, 4).map(ev =>
+              `<i class="cal-dot is-${ev.subtype || ev.category}"></i>`
+            ).join("") + (evs.length > 4 ? `<span class="cal-dot-more">+${evs.length - 4}</span>` : "");
+            return `<button type="button" class="${cls}" data-cal-date="${cell.date}" aria-label="${dateText(cell.date)} 일정 ${evs.length}건" aria-pressed="${isSelected}">
+              <span class="cal-cell-top"><span class="cal-day-num">${cell.day}</span>${isToday ? '<span class="cal-today-dot" title="기준일"></span>' : ""}</span>
+              <span class="cal-chips">${desktopChips}</span>
+              <span class="cal-dots">${mobileDots}</span>
+            </button>`;
+          }).join("")}
+        </div>
+      </section>
+      <div class="cal-side">
+        <section class="panel cal-day-detail" id="cal-day-detail" aria-label="선택한 날짜 일정">
+          ${calendarDayDetailMarkup(calSelectedDate, eventsByDate)}
+        </section>
+        <details class="panel cal-month-agenda"${mobile ? "" : " open"} aria-label="${calM}월 전체 일정">
+          <summary class="cal-agenda-summary">
+            <h3>${calM}월 전체 일정</h3>
+            <span class="count-chip">${monthEvents.length}건</span>
+          </summary>
+          <div class="cal-agenda-body">
+            ${monthEvents.length
+              ? `<div class="cal-agenda-list">${monthEvents.map(ev => {
+                const isSel = ev.date === calSelectedDate;
+                return `<button type="button" class="cal-agenda-item${isSel ? " is-selected" : ""}" data-cal-date="${ev.date}">
+                  <span class="cal-agenda-date">${ev.date.slice(5).replace("-", ".")}</span>
+                  <span class="cal-badge is-${ev.subtype || ev.category}">${html(ev.badge)}</span>
+                  <span class="cal-agenda-title">${html(ev.title)}</span>
+                  <strong class="cal-agenda-amt ${ev.direction === "in" ? "profit" : ""}">${ev.direction === "in" ? "+" : ""}${won(ev.amountKrw)}</strong>
+                </button>`;
+              }).join("")}</div>`
+              : '<div class="empty cal-agenda-empty">이 달에는 선택한 구분의 일정이 없습니다.</div>'}
+          </div>
+        </details>
+      </div>
+    </div>
+    ${upcomingYears.length ? `<section class="tree cal-upcoming-section" aria-label="다가오는 주요 만기 및 채권 일정">
+      <div class="section-head">
+        <div><h2>다가오는 주요 만기 · 채권 일정</h2><span class="count-chip">${upcomingMajor.length}건</span></div>
+        <span class="small muted">${mobile ? "터치하여 해당 날짜로 이동" : "선택하면 해당 날짜로 이동합니다"}</span>
+      </div>
+      <div class="panel table-panel cal-upcoming-panel">
+        ${upcomingYears.map(yg => `<details class="cal-year-group" data-cal-year="${yg.year}"${calOpenYears?.has(yg.year) ? " open" : ""}>
+          <summary class="cal-year-summary">
+            <strong>${yg.year}년</strong>
+            <span class="count-chip">${yg.count}건</span>
+            <span class="num profit">+${won(yg.totalKrw)}</span>
+          </summary>
+          <div class="cal-year-body">
+            ${yg.months.map(mg => `<details class="cal-month-group" data-cal-ym="${mg.ym}"${calOpenMonths?.has(mg.ym) ? " open" : ""}>
+              <summary class="cal-month-head">
+                <span class="cal-month-label"><strong>${mg.month}월</strong><span>${mg.count}건</span></span>
+                <span class="cal-month-sum num">+${won(mg.totalKrw)}</span>
+              </summary>
+              <div class="cal-upcoming-list">
+                ${mg.items.map(ev => `<button type="button" class="cal-upcoming-row${ev.date === calSelectedDate ? " is-selected" : ""}" data-cal-jump="${ev.date}">
+                  <span class="cal-upcoming-left">
+                    <span class="cal-upcoming-main">
+                      <span class="cal-badge is-${ev.subtype || ev.category}">${html(ev.badge)}</span>
+                      <strong class="cal-upcoming-title">${html(ev.title)}</strong>
+                    </span>
+                    <span class="cal-upcoming-sub">${Number(ev.date.slice(8))}일 (${weekdayKo(ev.date)}) · ${html(ev.subtitle)}</span>
+                  </span>
+                  <span class="cal-upcoming-right">
+                    <strong class="cal-upcoming-amt profit">+${won(ev.amountKrw)}</strong>
+                    <span class="cal-upcoming-dday">${relativeDayText(ev.date, data.asOf)} ›</span>
+                  </span>
+                </button>`).join("")}
+              </div>
+            </details>`).join("")}
+          </div>
+        </details>`).join("")}
+      </div>
+    </section>` : ""}`;
 }
 
 /* Banking / Cash & Savings */
@@ -1886,6 +2166,30 @@ function wirePage() {
     render();
     $("#dividend-year").focus();
   });
+  $("#cal-year")?.addEventListener("change", e => {
+    setCalendarMonth(`${e.target.value}-${calMonth.slice(5, 7)}`);
+    render();
+    $("#cal-year")?.focus();
+  });
+  $("#cal-month")?.addEventListener("change", e => {
+    setCalendarMonth(`${calMonth.slice(0, 4)}-${e.target.value}`);
+    render();
+    $("#cal-month")?.focus();
+  });
+  for (const el of $$(".cal-year-group[data-cal-year]")) {
+    el.addEventListener("toggle", () => {
+      if (!calOpenYears) calOpenYears = new Set();
+      if (el.open) calOpenYears.add(el.dataset.calYear);
+      else calOpenYears.delete(el.dataset.calYear);
+    });
+  }
+  for (const el of $$(".cal-month-group[data-cal-ym]")) {
+    el.addEventListener("toggle", () => {
+      if (!calOpenMonths) calOpenMonths = new Set();
+      if (el.open) calOpenMonths.add(el.dataset.calYm);
+      else calOpenMonths.delete(el.dataset.calYm);
+    });
+  }
   $("#csv-file")?.addEventListener("change", e => readCsvFile(e.target.files[0]));
   const dropzone = $("#csv-dropzone");
   if (dropzone) {
@@ -1980,6 +2284,64 @@ content.addEventListener("click", e => {
     });
   }
   if ("closeAssetDetail" in target.dataset) { toggleAssetClassDetail(null); return; }
+  if ("calToday" in target.dataset) {
+    setCalendarMonth(data.asOf.slice(0, 7), data.asOf);
+    render();
+    $("[data-cal-today]")?.focus();
+    return;
+  }
+  if (target.dataset.calStep) {
+    setCalendarMonth(shiftYearMonth(calMonth, Number(target.dataset.calStep)));
+    render();
+    $(`[data-cal-step="${target.dataset.calStep}"]`)?.focus();
+    return;
+  }
+  if (target.dataset.calFilter) {
+    calFilter = target.dataset.calFilter;
+    render();
+    $(`[data-cal-filter="${calFilter}"]`)?.focus();
+    return;
+  }
+  if (target.dataset.calJump) {
+    const dt = target.dataset.calJump;
+    setCalendarMonth(dt.slice(0, 7), dt);
+    render();
+    const board = $(".cal-board");
+    if (board && board.getBoundingClientRect().top < 72) {
+      const behavior = matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth";
+      board.scrollIntoView({ behavior, block: "start" });
+    }
+    return;
+  }
+  if (target.dataset.calDate) {
+    const dt = target.dataset.calDate;
+    if (!dt.startsWith(calMonth)) {
+      setCalendarMonth(dt.slice(0, 7), dt);
+      render();
+    } else {
+      calSelectedDate = dt;
+      const { filtered } = calendarEventsFiltered();
+      const eventsByDate = new Map();
+      for (const ev of filtered) {
+        if (!eventsByDate.has(ev.date)) eventsByDate.set(ev.date, []);
+        eventsByDate.get(ev.date).push(ev);
+      }
+      const detailBox = $("#cal-day-detail");
+      if (detailBox) detailBox.innerHTML = calendarDayDetailMarkup(dt, eventsByDate);
+      for (const btn of $$(".cal-cell")) {
+        const match = btn.dataset.calDate === dt;
+        btn.classList.toggle("is-selected", match);
+        btn.setAttribute("aria-pressed", String(match));
+      }
+      for (const row of $$(".cal-agenda-item")) {
+        row.classList.toggle("is-selected", row.dataset.calDate === dt);
+      }
+      for (const row of $$(".cal-upcoming-row")) {
+        row.classList.toggle("is-selected", row.dataset.calJump === dt);
+      }
+    }
+    return;
+  }
   if (target.id === "retry-settings") { settingsError = ""; paintSettings(); loadSettings(); }
   if (target.dataset.cashFilter) { bankingFilter = target.dataset.cashFilter; render(); $(`[data-cash-filter="${bankingFilter}"]`)?.focus(); }
   if (target.dataset.add) {
@@ -2274,8 +2636,11 @@ function confirmAction(title, description, label, action) {
 let chartWidth = innerWidth;
 window.addEventListener("resize", () => {
   if (chartWidth === innerWidth) return;
+  const crossedMobile = (chartWidth <= 760) !== (innerWidth <= 760);
   chartWidth = innerWidth;
-  if (data && ["trend", "dividends", "bonds"].includes(route)) render();
+  if (data && (["trend", "dividends", "bonds"].includes(route) || (crossedMobile && ["dashboard", "calendar", "banking"].includes(route)))) {
+    render();
+  }
 });
 
 $("#reset").onclick = () => confirmAction(

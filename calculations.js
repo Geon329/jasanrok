@@ -297,3 +297,182 @@ export function cashTotals(valuedCash, securitiesValueKrw = 0) {
     netWorthKrw: securitiesValueKrw + totalBalanceKrw
   };
 }
+
+const CAL_PRIORITY = { maturity: 0, bond: 1, dividend: 2, savings: 3, trade: 4 };
+
+export function buildCalendarEvents(stateData) {
+  if (!stateData) return [];
+  const asOf = stateData.asOf || "";
+  const accounts = stateData.accounts || [];
+  const instruments = stateData.instruments || [];
+  const accountMap = new Map(accounts.map(a => [a.id, a]));
+  const instMap = new Map(instruments.map(i => [i.id, i]));
+  const apiAcctIds = new Set(accounts.filter(a => /^API\s/.test(a.name || "")).map(a => a.id));
+
+  const fmtNum = (v, d = 0) => Number(v).toLocaleString("ko-KR", { maximumFractionDigits: d, minimumFractionDigits: d });
+  const fmtMoney = (v, cur) => cur === "KRW" ? `${fmtNum(v)}원` : `$${fmtNum(v, 2)}`;
+  const fmtQty = (q, assetClass) => assetClass === "채권" ? `${fmtNum(q)}좌` : `${fmtNum(q, q % 1 ? 2 : 0)}주`;
+
+  const events = [];
+
+  for (const t of (stateData.trades || [])) {
+    if (stateData.dataMode === "live" && apiAcctIds.has(t.accountId)) continue;
+    const acct = accountMap.get(t.accountId);
+    const inst = instMap.get(t.instrumentId);
+    if (!acct || !inst || !t.date) continue;
+    const isBuy = t.side === "buy";
+    const amountKrw = (t.quantity * t.price + (isBuy ? t.fee : -t.fee)) * t.fxRate;
+    events.push({
+      id: `trade:${t.id}`,
+      date: t.date,
+      category: "trade",
+      subtype: t.side,
+      badge: isBuy ? "매수" : "매도",
+      title: `${inst.name} ${isBuy ? "매수" : "매도"}`,
+      subtitle: `${acct.broker} · ${acct.name} · ${fmtQty(t.quantity, inst.assetClass)} × ${fmtMoney(t.price, inst.currency)}`,
+      amountKrw,
+      direction: isBuy ? "out" : "in",
+      status: t.date <= asOf ? "done" : "scheduled",
+      link: "#trades"
+    });
+  }
+
+  for (const x of (stateData.apiExecutions || [])) {
+    if (!x.date) continue;
+    const isBuy = x.side === "buy";
+    const amountKrw = x.quantity * x.price * x.fxRate + (isBuy ? 1 : -1) * (x.fee || 0) * x.fxRate;
+    events.push({
+      id: `exec:${x.id}`,
+      date: x.date,
+      category: "trade",
+      subtype: x.side,
+      badge: isBuy ? "매수" : "매도",
+      title: `${x.name} ${isBuy ? "매수" : "매도"}`,
+      subtitle: `${x.brokerName} · ${x.accountName} · ${fmtQty(x.quantity, "주식")} × ${fmtMoney(x.price, x.currency)}`,
+      amountKrw,
+      direction: isBuy ? "out" : "in",
+      status: x.date <= asOf ? "done" : "scheduled",
+      link: "#trades"
+    });
+  }
+
+  for (const d of (stateData.dividends || [])) {
+    const acct = accountMap.get(d.accountId);
+    const inst = instMap.get(d.instrumentId);
+    if (!acct || !inst || !d.date) continue;
+    events.push({
+      id: `div:${d.id}`,
+      date: d.date,
+      category: "dividend",
+      subtype: "dividend",
+      badge: "배당",
+      title: `${inst.name} 배당금`,
+      subtitle: `${acct.broker} · ${acct.name} · 세전 ${fmtMoney(d.gross, inst.currency)}`,
+      amountKrw: (d.gross - d.tax) * d.fxRate,
+      direction: "in",
+      status: d.date <= asOf ? "done" : "scheduled",
+      link: "#dividends"
+    });
+  }
+
+  for (const c of (stateData.cashHoldings || [])) {
+    if (c.category !== "deposit" && c.category !== "installment") continue;
+    if (c.category === "deposit" && c.startDate) {
+      events.push({
+        id: `sav-open:${c.id}`,
+        date: c.startDate,
+        category: "savings",
+        subtype: "deposit_open",
+        badge: "예금 가입",
+        title: `${c.name} 가입`,
+        subtitle: `${c.institution} · 연 ${fmtNum(c.rate, 2)}% · 만기 ${(c.maturityDate || "").replaceAll("-", ".")}`,
+        amountKrw: c.balanceKrw,
+        direction: "out",
+        status: c.startDate <= asOf ? "done" : "scheduled",
+        link: "#banking"
+      });
+    }
+    if (c.category === "installment" && Array.isArray(c.schedule)) {
+      for (const s of c.schedule) {
+        const isFirst = s.round === 1;
+        events.push({
+          id: `sav-pay:${c.id}:${s.round}`,
+          date: s.date,
+          category: "savings",
+          subtype: isFirst ? "installment_open" : "installment_pay",
+          badge: isFirst ? "적금 가입" : "적금 납입",
+          title: isFirst ? `${c.name} 가입 (1/${c.totalInstallments}회)` : `${c.name} (${s.round}/${c.totalInstallments}회)`,
+          subtitle: `${c.institution} · 누적 ${fmtNum(Math.round(s.cumulativeKrw))}원`,
+          amountKrw: s.amountKrw,
+          direction: "out",
+          status: s.paid ? "done" : "scheduled",
+          link: "#banking"
+        });
+      }
+    }
+    if (c.maturityDate) {
+      events.push({
+        id: `mat:${c.id}`,
+        date: c.maturityDate,
+        category: "maturity",
+        subtype: c.category === "deposit" ? "deposit_maturity" : "installment_maturity",
+        badge: c.category === "deposit" ? "예금 만기" : "적금 만기",
+        title: `${c.name} 만기`,
+        subtitle: `${c.institution} · 원금 ${fmtNum(Math.round(c.maturityPrincipalKrw))}원 + 세후이자 ${fmtNum(Math.round(c.maturityInterestNetKrw))}원`,
+        amountKrw: c.maturityTotalNetKrw,
+        direction: "in",
+        status: c.matured ? "done" : "scheduled",
+        link: "#banking"
+      });
+    }
+  }
+
+  for (const h of (stateData.holdings || [])) {
+    const inst = instMap.get(h.instrumentId);
+    const acct = accountMap.get(h.accountId);
+    if (!inst || !acct || inst.assetClass !== "채권" || !inst.maturityDate || !(inst.couponMonths > 0)) continue;
+    const ownTrades = (stateData.trades || []).filter(t => t.accountId === h.accountId && t.instrumentId === h.instrumentId);
+    const firstBuyDate = ownTrades.length ? ownTrades.map(t => t.date).sort()[0] : asOf;
+    let cursor = new Date(`${inst.maturityDate}T00:00:00Z`);
+    for (let guard = 0; guard < 240; guard++) {
+      const d = cursor.toISOString().slice(0, 10);
+      if (d < firstBuyDate) break;
+      events.push({
+        id: `bond-cpn:${h.accountId}:${h.instrumentId}:${d}`,
+        date: d,
+        category: "bond",
+        subtype: "bond_coupon",
+        badge: "채권 이자",
+        title: `${inst.name} 이자`,
+        subtitle: `${acct.broker} · ${acct.name} · 표면 연 ${fmtNum(inst.couponRate, 2)}% (세전)`,
+        amountKrw: h.quantity * inst.faceValue * (inst.couponRate / 100) * (inst.couponMonths / 12) * h.fxRate,
+        direction: "in",
+        status: d <= asOf ? "done" : "scheduled",
+        link: "#bonds"
+      });
+      if (d === inst.maturityDate) {
+        events.push({
+          id: `bond-mat:${h.accountId}:${h.instrumentId}:${d}`,
+          date: d,
+          category: "bond",
+          subtype: "bond_maturity",
+          badge: "채권 만기",
+          title: `${inst.name} 만기 상환`,
+          subtitle: `${acct.broker} · ${acct.name} · 액면 원금 상환`,
+          amountKrw: h.quantity * inst.faceValue * h.fxRate,
+          direction: "in",
+          status: d <= asOf ? "done" : "scheduled",
+          link: "#bonds"
+        });
+      }
+      cursor.setUTCMonth(cursor.getUTCMonth() - inst.couponMonths);
+    }
+  }
+
+  events.sort((a, b) =>
+    a.date.localeCompare(b.date) ||
+    ((CAL_PRIORITY[a.category] ?? 9) - (CAL_PRIORITY[b.category] ?? 9)) ||
+    a.id.localeCompare(b.id)
+  );
+  return events;
+}
