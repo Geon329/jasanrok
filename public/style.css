@@ -3867,10 +3867,10 @@ dialog.wide {
     min-height: 36px;
   }
 
-  /* Fixed Native Bottom Tab Bar */
+  /* Fixed Native Bottom Tab Bar (5 focused mobile tabs) */
   .mobile-tabbar {
     display: grid;
-    grid-template-columns: repeat(7, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     position: fixed;
     left: 0;
     right: 0;
@@ -3888,7 +3888,8 @@ dialog.wide {
     box-shadow: 0 -4px 24px rgba(0, 0, 0, 0.42);
   }
 
-  .mobile-tabbar a {
+  .mobile-tabbar a,
+  .mobile-tabbar button {
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -3897,15 +3898,20 @@ dialog.wide {
     min-height: 48px;
     text-decoration: none;
     color: var(--muted);
+    background: transparent;
+    border: 0;
+    font-family: inherit;
     font-size: 10px;
     letter-spacing: -0.02em;
     font-weight: 600;
     white-space: nowrap;
     border-radius: 10px;
+    cursor: pointer;
     transition: color var(--fast) ease, transform var(--fast) ease;
   }
 
-  .mobile-tabbar a:active {
+  .mobile-tabbar a:active,
+  .mobile-tabbar button:active {
     transform: scale(0.94);
   }
 
@@ -3924,16 +3930,19 @@ dialog.wide {
     height: 18px;
   }
 
-  .mobile-tabbar a[aria-current="page"] {
+  .mobile-tabbar a[aria-current="page"],
+  .mobile-tabbar button[aria-current="page"] {
     color: var(--accent);
     font-weight: 600;
   }
 
-  .mobile-tabbar a[aria-current="page"] .tab-icon {
+  .mobile-tabbar a[aria-current="page"] .tab-icon,
+  .mobile-tabbar button[aria-current="page"] .tab-icon {
     background: var(--accent-soft);
   }
 
-  .mobile-tabbar a[aria-current="page"] .icon {
+  .mobile-tabbar a[aria-current="page"] .icon,
+  .mobile-tabbar button[aria-current="page"] .icon {
     stroke-width: 2.2;
   }
 
@@ -4669,4 +4678,149 @@ dialog.wide {
   .connect-form .dialog-actions {
     flex-wrap: wrap;
   }
+}
+
+/* Surgical UX Structure Additions (Original Design Tokens Only) */
+.ticker-bar[hidden],
+.holding-drawer[hidden],
+.drawer-backdrop[hidden],
+.notification[hidden] {
+  display: none !important;
+}
+
+.sub-route-bar {
+  display: inline-flex;
+  align-items: center;
+  margin-bottom: var(--s4);
+}
+
+.holdings-desktop tbody tr[data-holding-key] {
+  cursor: pointer;
+  transition: background-color var(--fast) ease;
+}
+.holdings-desktop tbody tr[data-holding-key]:hover td {
+  background: var(--surface-subtle);
+}
+.holdings-desktop tbody tr[data-holding-key][aria-selected="true"] td {
+  background: var(--accent-soft);
+}
+
+.holdings-expand-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s3);
+  margin-top: var(--s3);
+  padding-top: var(--s3);
+  border-top: var(--hairline) solid var(--line);
+}
+
+.drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 45;
+  background: rgba(16, 19, 24, 0.34);
+  backdrop-filter: blur(2px);
+}
+.holding-drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(440px, 100vw);
+  z-index: 50;
+  background: var(--surface);
+  border-left: var(--hairline) solid var(--line);
+  box-shadow: var(--shadow-dialog);
+  padding: var(--s6);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s4);
+  overflow-y: auto;
+  animation: drawerSlideIn 220ms var(--ease) both;
+}
+@keyframes drawerSlideIn {
+  from { opacity: 0; transform: translateX(28px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+.holding-drawer-sub {
+  margin: 0;
+}
+.holding-drawer-sec-head {
+  margin-bottom: var(--s2);
+}
+.holding-drawer-sec-head h3 {
+  font-size: 14px;
+  margin: 0;
+}
+.holding-drawer-trades {
+  display: grid;
+  gap: var(--s2);
+}
+.holding-drawer-trade {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--s3);
+  padding: 10px 12px;
+  border-radius: var(--control-radius);
+  background: var(--surface-subtle);
+  font-size: 13px;
+}
+.holding-drawer-foot {
+  margin-top: auto;
+  display: flex;
+  gap: var(--s2);
+}
+.holding-drawer-foot .button.primary {
+  flex: 1;
+}
+
+.more-sheet-list {
+  display: grid;
+  gap: var(--s2);
+  margin-top: var(--s3);
+}
+.more-sheet-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s3);
+  padding: 13px 14px;
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+  color: var(--ink);
+  text-decoration: none;
+  font-weight: 600;
+  font-size: 14px;
+}
+.more-sheet-item small {
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.notification {
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+}
+.notif-undo {
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.14);
+  color: var(--surface);
+  border-radius: var(--pill);
+  padding: 4px 12px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+:root[data-theme="dark"] .notif-undo {
+  border-color: rgba(16, 19, 24, 0.25);
+  background: rgba(16, 19, 24, 0.12);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .holding-drawer { animation: none; }
 }

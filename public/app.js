@@ -75,35 +75,40 @@ const routes = {
   settings: "설정"
 };
 const primaryNav = [
-  { key: "dashboard", label: "대시보드", mobileLabel: "홈" },
-  { key: "calendar", label: "캘린더", mobileLabel: "캘린더" },
-  { key: "banking", label: "예·적금", mobileLabel: "예적금" },
-  { key: "trend", label: "트렌드", mobileLabel: "트렌드" },
-  { key: "dividends", label: "배당", mobileLabel: "배당" },
-  { key: "bonds", label: "채권", mobileLabel: "채권" },
-  { key: "trades", label: "거래내역", mobileLabel: "거래" }
+  { key: "dashboard", label: "대시보드", mobileLabel: "홈", group: ["dashboard"] },
+  { key: "trend", label: "트렌드", mobileLabel: "트렌드", group: ["trend"] },
+  { key: "calendar", label: "캘린더·배당", mobileLabel: "캘린더", group: ["calendar", "dividends"] },
+  { key: "banking", label: "예적금·채권", mobileLabel: "예적금", group: ["banking", "bonds"] },
+  { key: "trades", label: "거래내역", mobileLabel: "거래", group: ["trades"] }
 ];
 const utilNav = [
-  { key: "import", label: "가져오기", title: "CSV 거래 가져오기" },
-  { key: "settings", label: "설정", title: "증권사 API 설정" }
+  { key: "import", label: "가져오기·설정", title: "CSV 가져오기 및 증권사 API 설정", group: ["import", "settings"] }
 ];
-$("#nav").innerHTML = primaryNav.map(({ key, label }) =>
-  `<a href="#${key}" data-route="${key}">${icon(key)}<span>${label}</span></a>`
+$("#nav").innerHTML = primaryNav.map(({ key, label, group }) =>
+  `<a href="#${key}" data-route="${key}" data-group="${group.join(",")}">${icon(key)}<span>${label}</span></a>`
 ).join("");
-$("#util-nav").innerHTML = utilNav.map(({ key, label, title }) =>
-  `<a href="#${key}" class="util-link" data-route="${key}" title="${title}" aria-label="${title}">${icon(key)}<span>${label}</span></a>`
+$("#util-nav").innerHTML = utilNav.map(({ key, label, title, group }) =>
+  `<a href="#${key}" class="util-link" data-route="${key}" data-group="${group.join(",")}" title="${title}" aria-label="${title}">${icon(key)}<span>${label}</span></a>`
 ).join("");
+const mobileNavItems = [
+  { key: "dashboard", mobileLabel: "홈", group: ["dashboard"] },
+  { key: "trend", mobileLabel: "트렌드", group: ["trend"] },
+  { key: "calendar", mobileLabel: "캘린더", group: ["calendar"] },
+  { key: "trades", mobileLabel: "거래", group: ["trades"] }
+];
 const mobileTabbar = $("#mobile-tabbar");
 if (mobileTabbar) {
-  mobileTabbar.innerHTML = primaryNav.map(({ key, mobileLabel }) =>
-    `<a href="#${key}" data-route="${key}"><span class="tab-icon">${icon(key)}</span><span>${mobileLabel}</span></a>`
-  ).join("");
+  mobileTabbar.innerHTML =
+    mobileNavItems.map(({ key, mobileLabel, group }) =>
+      `<a href="#${key}" data-route="${key}" data-group="${group.join(",")}"><span class="tab-icon">${icon(key)}</span><span>${mobileLabel}</span></a>`
+    ).join("") +
+    `<button type="button" id="open-more-sheet" data-group="banking,dividends,bonds,import,settings" aria-haspopup="dialog" aria-controls="more-sheet"><span class="tab-icon">${icon("settings")}</span><span>더보기</span></button>`;
 }
 
 /* State */
 let settings = null, settingsError = "", settingsSeq = 0;
 const checkResults = {};
-let data, loading = false, syncingAll = false, syncingTrades = false, syncingDividends = false, autoSyncTimer = null, initialAutoSynced = false, route = "dashboard", lastRenderedRoute = "", range = "6M", trendMobileMetric = "value", allocationMode = "broker", selectedAssetClass = null, holdingsSort = "default", dividendMode = "net", dividendYear = "2026", bankingFilter = "all", calMonth = "", calSelectedDate = "", calFilter = "all", calOpenYears = null, calOpenMonths = null, mobileFiltersOpen = false, preview = null, csvText = "";
+let data, loading = false, syncingAll = false, syncingTrades = false, syncingDividends = false, autoSyncTimer = null, initialAutoSynced = false, route = "dashboard", lastRenderedRoute = "", range = "6M", trendMobileMetric = "value", allocationMode = "broker", selectedAssetClass = null, holdingsSort = "value", showAllHoldings = false, selectedHoldingKey = null, dividendMode = "net", dividendYear = "2026", bankingFilter = "all", calMonth = "", calSelectedDate = "", calFilter = "all", calOpenYears = null, calOpenMonths = null, mobileFiltersOpen = false, preview = null, csvText = "";
 const filters = { broker: "", account: "", instrument: "", side: "", from: "", to: "" };
 const content = $("#content"), editor = $("#editor");
 const shortTime = value => {
@@ -233,12 +238,24 @@ async function api(path, { timeout = 15000, ...options } = {}) {
   if (!response.ok) throw new Error(result.error || "요청을 처리하지 못했습니다.");
   return result;
 }
-function announce(message) {
+function announce(message, { onUndo = null } = {}) {
   const node = $("#notification");
-  node.textContent = message;
+  node.innerHTML = `<span>${html(message)}</span>${onUndo ? '<button type="button" class="notif-undo" id="notif-undo">실행 취소</button>' : ""}`;
   node.hidden = false;
   clearTimeout(announce.timer);
-  announce.timer = setTimeout(() => { node.hidden = true; }, 5000);
+  if (onUndo) {
+    $("#notif-undo")?.addEventListener("click", async () => {
+      try {
+        await onUndo();
+        node.hidden = true;
+        await load();
+        announce("방금 변경한 기록을 되돌렸습니다.");
+      } catch (err) {
+        announce(`되돌리기 실패: ${err.message}`);
+      }
+    });
+  }
+  announce.timer = setTimeout(() => { node.hidden = true; }, onUndo ? 7000 : 5000);
 }
 async function load() {
   if (loading) return;
@@ -270,12 +287,22 @@ function table(headers, rows, label, cls = "", numFrom = 2) {
   return `<div class="table-scroll ${cls}" tabindex="0" role="region" aria-label="${label}"><table><thead><tr>${headers.map((h, n) => `<th scope="col"${n >= numFrom ? ' class="num"' : ""}>${h}</th>`).join("")}</tr></thead><tbody>${rows || `<tr><td colspan="${headers.length}"><div class="empty">조건에 맞는 항목이 없습니다.</div></td></tr>`}</tbody></table></div>`;
 }
 
+function subRouteSwitch(items) {
+  return `<div class="sub-route-bar"><div class="range" role="navigation" aria-label="관련 화면">${items.map(([k, label]) =>
+    `<button type="button" data-jump-route="${k}" aria-pressed="${route === k}">${label}</button>`
+  ).join("")}</div></div>`;
+}
 function render() {
   route = location.hash.slice(1) in routes ? location.hash.slice(1) : "dashboard";
   document.title = `${routes[route]} · 자산록`;
   const mobileTitle = $("#mobile-title");
   if (mobileTitle) mobileTitle.textContent = routes[route];
-  for (const a of $$("[data-route]")) a.setAttribute("aria-current", a.dataset.route === route ? "page" : "false");
+  for (const el of $$("[data-group]")) {
+    const grp = (el.dataset.group || "").split(",");
+    el.setAttribute("aria-current", grp.includes(route) ? "page" : "false");
+  }
+  const tickerBar = $(".ticker-bar");
+  if (tickerBar) tickerBar.hidden = (route === "dashboard");
 
   const s = data.summary;
   const b = data.banking || { totalBalanceKrw: 0, liquidCashKrw: 0, savingsKrw: 0, accruedInterestNetKrw: 0, expectedInterestNetKrw: 0, maturityTotalNetKrw: 0, netWorthKrw: s.valueKrw };
@@ -613,8 +640,9 @@ function dashboard() {
       </div>
       ${holdingsTable()}
       <div class="holdings-mobile">
-        ${sortedHoldings().map(h => {
+        ${(showAllHoldings ? sortedHoldings() : sortedHoldings().slice(0, 5)).map(h => {
           const i = instrument(h.instrumentId);
+          const hKey = `${h.accountId}:${h.instrumentId}`;
           const qtyText = i.assetClass === "채권" ? `${num(h.quantity)}좌` : `${num(h.quantity, h.quantity % 1 ? 2 : 0)}주`;
           const avgText = i.currency === "KRW" ? `${num(h.averagePrice)}원` : `$${num(h.averagePrice, 2)}`;
           const curText = i.currency === "KRW" ? `${num(h.currentPrice)}원` : `$${num(h.currentPrice, 2)}`;
@@ -635,10 +663,15 @@ function dashboard() {
               <div><span>계좌</span><strong>${html(accountName(h.accountId))}</strong></div>
               <div><span>누적 배당 (세후)</span><strong>${won(h.dividendNetKrw)}</strong></div>
               ${i.currency !== "KRW" ? `<div><span>적용 환율</span><strong>1 USD = ${num(h.fxRate, 2)}원</strong></div>` : `<div><span>종목코드</span><strong>${html(i.symbol)} · ${i.assetClass}</strong></div>`}
+              <div class="m-row-actions"><button type="button" class="button quiet" data-holding-open="${hKey}">상세 드로어</button></div>
             </div>
           </details>`;
         }).join("")}
       </div>
+      ${data.holdings.length > 5 ? `<div class="holdings-expand-row">
+        <span class="small muted">${showAllHoldings ? `전체 ${data.holdings.length}개 종목 표시 중` : `상위 5개 요약 (전체 ${data.holdings.length}종목 · 행 클릭 시 상세 드로어)`}</span>
+        <button type="button" class="button quiet" id="toggle-all-holdings" aria-expanded="${showAllHoldings}">${showAllHoldings ? "상위 5종목만 보기" : `전체 ${data.holdings.length}종목 펼치기`}</button>
+      </div>` : ""}
       <div class="table-foot">매수원가는 잔여 보유분의 수수료 포함 이동평균 원가입니다. 수익은 배당을 제외한 미실현 손익입니다.</div>
     </section>`;
 }
@@ -815,10 +848,12 @@ function sortedHoldings() {
 }
 
 function holdingsTable() {
-  return table(["종목", "계좌", "수량", "평단가", "현재가", "평가금", "수익금 / 수익률", "누적 배당"], sortedHoldings().map(h => {
+  const rows = showAllHoldings ? sortedHoldings() : sortedHoldings().slice(0, 5);
+  return table(["종목", "계좌", "수량", "평단가", "현재가", "평가금", "수익금 / 수익률", "누적 배당"], rows.map(h => {
     const i = instrument(h.instrumentId), a = account(h.accountId);
     const t = tone(h.unrealizedPnlKrw);
-    return `<tr>
+    const hKey = `${h.accountId}:${h.instrumentId}`;
+    return `<tr data-holding-key="${hKey}" data-drilldown="holding" aria-selected="${selectedHoldingKey === hKey}">
       <td class="holding-name">
         <strong>${html(i.name)}</strong>
         <span class="ticker"><i class="asset-dot" style="background:${assetColorVar(i.assetClass)}"></i>${html(i.symbol)} · ${i.assetClass}</span>
@@ -832,6 +867,88 @@ function holdingsTable() {
       <td class="num">${num(h.dividendNetKrw)}<span class="secondary">세후 KRW</span></td>
     </tr>`;
   }).join(""), "보유종목 표", "holdings-desktop");
+}
+
+function openHoldingDrawer(accountId, instrumentId) {
+  const h = data.holdings.find(x => x.accountId === Number(accountId) && x.instrumentId === Number(instrumentId));
+  if (!h) return;
+  const i = instrument(h.instrumentId), a = account(h.accountId);
+  const t = tone(h.unrealizedPnlKrw);
+  selectedHoldingKey = `${h.accountId}:${h.instrumentId}`;
+  for (const tr of $$("#holdings-panel tbody tr[data-holding-key]")) {
+    tr.setAttribute("aria-selected", String(tr.dataset.holdingKey === selectedHoldingKey));
+  }
+  const ownTrades = data.trades
+    .filter(tr => tr.accountId === h.accountId && tr.instrumentId === h.instrumentId)
+    .sort((x, y) => y.date.localeCompare(x.date) || y.id - x.id);
+  const drawer = $("#holding-drawer"), backdrop = $("#drawer-backdrop");
+  if (!drawer || !backdrop) return;
+  drawer.innerHTML = `
+    <div class="asset-detail-head">
+      <div class="asset-detail-title">
+        <i class="asset-dot" style="background:${assetColorVar(i.assetClass)}"></i>
+        <h2>${html(i.name)}</h2>
+        <span class="count-chip">${html(i.assetClass)}</span>
+      </div>
+      <button type="button" class="button quiet asset-detail-close" id="close-holding-drawer" aria-label="종목 상세 닫기">${icon("close")}</button>
+    </div>
+    <p class="small muted holding-drawer-sub">${html(i.symbol)} · ${html(a.broker)} (${html(a.name)})</p>
+    <div class="asset-detail-summary">
+      <div><span>평가금액</span><strong>${won(h.valueKrw)}</strong></div>
+      <div><span>미실현 손익</span><strong class="${t}">${signed(h.unrealizedPnlKrw)}원 (${signed(h.unrealizedReturnPct, 2)}%)</strong></div>
+    </div>
+    <div class="asset-detail-list">
+      <div class="asset-item-row"><div class="asset-item-main"><span class="asset-item-name">보유 수량 / 평균 단가</span><span class="asset-item-val">${i.assetClass === "채권" ? `${num(h.quantity)}좌` : `${num(h.quantity, 2)}주`} · ${money(h.averagePrice, i.currency)}</span></div></div>
+      <div class="asset-item-row"><div class="asset-item-main"><span class="asset-item-name">현재가 / 적용 환율</span><span class="asset-item-val">${money(h.currentPrice, i.currency)}${i.currency === "USD" ? ` (${num(h.fxRate, 2)}원)` : ""}</span></div></div>
+      <div class="asset-item-row"><div class="asset-item-main"><span class="asset-item-name">누적 배당 (세후)</span><span class="asset-item-val profit">+${won(h.dividendNetKrw)}</span></div></div>
+    </div>
+    <div>
+      <div class="section-head holding-drawer-sec-head"><h3>최근 체결 이력</h3><span class="count-chip">${ownTrades.length}건</span></div>
+      <div class="holding-drawer-trades">
+        ${ownTrades.slice(0, 6).map(tr => `<div class="holding-drawer-trade">
+          <span>${dateText(tr.date)} · <strong class="${tr.side === "buy" ? "profit" : "loss"}">${tr.side === "buy" ? "매수" : "매도"}</strong></span>
+          <strong class="num">${num(tr.quantity, tr.quantity % 1 ? 2 : 0)}주 @ ${money(tr.price, i.currency)}</strong>
+        </div>`).join("") || '<p class="small muted">체결 기록이 없습니다.</p>'}
+      </div>
+    </div>
+    <div class="holding-drawer-foot">
+      <button type="button" class="button primary" id="drawer-add-trade" data-account-id="${h.accountId}" data-instrument-id="${h.instrumentId}">${icon("plus")}이 종목 거래 추가</button>
+    </div>
+  `;
+  drawer.hidden = false;
+  backdrop.hidden = false;
+  drawer.setAttribute("aria-hidden", "false");
+}
+
+function closeHoldingDrawer() {
+  const drawer = $("#holding-drawer"), backdrop = $("#drawer-backdrop");
+  if (drawer) { drawer.hidden = true; drawer.setAttribute("aria-hidden", "true"); }
+  if (backdrop) backdrop.hidden = true;
+  selectedHoldingKey = null;
+  for (const tr of $$("#holdings-panel tbody tr[data-holding-key]")) tr.setAttribute("aria-selected", "false");
+}
+
+function openMoreSheet() {
+  const sheet = $("#more-sheet");
+  if (!sheet) return;
+  const items = [
+    ["banking", "현금 · 예·적금", "입출금·파킹·만기 계산"],
+    ["dividends", "배당", "연도·월별 배당 흐름"],
+    ["bonds", "채권", "표면금리·이자 지급일"],
+    ["import", "CSV 가져오기", "거래 내역 일괄 등록"],
+    ["settings", "증권사 API 설정", "동기화 및 계좌 관리"]
+  ];
+  sheet.innerHTML = `<form method="dialog">
+    <div class="dialog-head"><h2 id="more-sheet-title">전체 메뉴</h2><button type="button" class="button quiet" id="close-more-sheet" aria-label="닫기">${icon("close")}</button></div>
+    <div class="more-sheet-list">
+      ${items.map(([k, title, sub]) => `<a class="more-sheet-item" href="#${k}" data-sheet-route="${k}"><span>${title}</span><small>${sub}</small></a>`).join("")}
+    </div>
+  </form>`;
+  sheet.showModal();
+  $("#close-more-sheet")?.addEventListener("click", () => sheet.close());
+  for (const a of sheet.querySelectorAll("[data-sheet-route]")) {
+    a.addEventListener("click", () => sheet.close());
+  }
 }
 
 /* Calendar */
@@ -993,7 +1110,7 @@ function calendarPage() {
 
   const todayAction = `<button type="button" class="button" data-cal-today>기준일 (${dateText(data.asOf)})</button>`;
 
-  return pageHead("자산 캘린더", "", todayAction) +
+  return subRouteSwitch([["calendar", "자산 캘린더"], ["dividends", "배당"]]) + pageHead("자산 캘린더", "", todayAction) +
     `<div class="cal-toolbar">
       <div class="cal-nav" aria-label="월 이동">
         <button type="button" class="button cal-step-btn" data-cal-step="-1" aria-label="이전 달">‹</button>
@@ -1235,7 +1352,7 @@ function bankingPage() {
       </div>
     </section>` : "";
 
-  return pageHead("현금 · 예·적금", "은행 입출금, 정기예금, 정기적금과 증권사 예수금을 통합 관리합니다.", action) +
+  return subRouteSwitch([["banking", "현금 · 예·적금"], ["bonds", "채권"]]) + pageHead("현금 · 예·적금", "은행 입출금, 정기예금, 정기적금과 증권사 예수금을 통합 관리합니다.", action) +
     `<div class="trend-summary bond-summary desktop-only-grid">
       <div class="trend-tile"><small>현금 · 예·적금 합계</small><strong>${won(b.totalBalanceKrw)}</strong><span class="tile-sub">입출금·예수금 ${won(b.liquidCashKrw)} · 예·적금 ${won(b.savingsKrw)}</span></div>
       <div class="trend-tile"><small>예·적금 만기 예상 세후이자</small><strong class="profit">+${won(b.expectedInterestNetKrw)}</strong><span class="tile-sub">경과 세후이자 +${won(b.accruedInterestNetKrw)} · 만기 수령 ${won(b.maturityTotalNetKrw)}</span></div>
@@ -1682,7 +1799,7 @@ function dividendPage() {
     ? `<div class="head-actions"><button type="button" class="button sync-now-btn${syncingDividends ? " is-spinning" : ""}" data-sync-dividends data-sync-dividends-label="배당 동기화"${syncingDividends ? " disabled" : ""}>${icon("refresh")}<span>${syncingDividends ? "조회 중..." : "배당 동기화"}</span></button>${addButton("dividends")}</div>`
     : addButton("dividends");
 
-  return pageHead("배당", "지급일 환율로 환산한 연도·월별 배당 기록입니다.", divAction) +
+  return subRouteSwitch([["calendar", "자산 캘린더"], ["dividends", "배당"]]) + pageHead("배당", "지급일 환율로 환산한 연도·월별 배당 기록입니다.", divAction) +
     `<section class="panel">
       <div class="section-head dividend-head">
         <h2>월별 수령액</h2>
@@ -1768,7 +1885,7 @@ function bondPage() {
   const nextEvent = nextEvents[0];
   const mobile = innerWidth <= 760;
 
-  return pageHead("채권", "보유 채권의 표면금리, 이자 지급일, 만기 원금 일정을 확인하세요.") +
+  return subRouteSwitch([["banking", "현금 · 예·적금"], ["bonds", "채권"]]) + pageHead("채권", "보유 채권의 표면금리, 이자 지급일, 만기 원금 일정을 확인하세요.") +
     `${data.bonds.length ? `<div class="trend-summary bond-summary desktop-only-grid">
       <div class="trend-tile"><small>보유 채권 총 평가금액</small><strong>${won(totalBondValue)}</strong><span class="tile-sub">총 ${data.bonds.length}개 종목</span></div>
       <div class="trend-tile"><small>연간 예상 세전 이자</small><strong>${won(annualInterestKrw)}</strong><span class="tile-sub">현재 보유 수량 · 기준일 환율</span></div>
@@ -1820,7 +1937,7 @@ function bondPage() {
 /* CSV Import */
 function importPage() {
   const sampleItems = [["kiwoom", "키움증권"], ["korea-investment", "한국투자증권"], ["nh", "NH 나무"]];
-  return pageHead("CSV 가져오기", "파일을 선택하거나 끌어다 놓아 검토한 뒤 거래 원장에 한 번에 반영합니다.") +
+  return subRouteSwitch([["import", "CSV 가져오기"], ["settings", "증권사 API 설정"]]) + pageHead("CSV 가져오기", "파일을 선택하거나 끌어다 놓아 검토한 뒤 거래 원장에 한 번에 반영합니다.") +
     `<div class="import-grid">
       <section class="panel stack">
         <h2>거래 파일 선택</h2>
@@ -1928,7 +2045,7 @@ function settingsPage() {
   const autoOpts = [[1, "1분마다"], [5, "5분마다 (권장)"], [15, "15분마다"], [30, "30분마다"]];
   const dayOpts = [[7, "최근 7일"], [30, "최근 30일"], [90, "최근 90일"]];
   const divDayOpts = [[90, "최근 90일"], [180, "최근 180일"], [365, "최근 1년"]];
-  return pageHead("설정", "증권사 Open API 연결과 자동 동기화·기록 주기를 관리합니다.") +
+  return subRouteSwitch([["import", "CSV 가져오기"], ["settings", "증권사 API 설정"]]) + pageHead("설정", "증권사 Open API 연결과 자동 동기화·기록 주기를 관리합니다.") +
     `<div class="notice"><span>조회 전용 연결이며 주문 기능은 없습니다. 키와 계좌번호는 Windows 자격 증명 관리자에만 저장합니다. 연결 후 <strong>잔고 데이터 가져오기</strong>를 한 번 실행하면 이후 대시보드에서 자동·원클릭 갱신됩니다.</span></div>
     <h2 class="settings-subheading">자동 동기화 · 기록</h2>
     <section class="panel settings-group" aria-label="자동 동기화 및 자동 기록">
@@ -2328,7 +2445,29 @@ function wirePage() {
 
 content.addEventListener("click", e => {
   const target = e.target.closest("button");
-  if (!target) return;
+  if (!target) {
+    const tr = e.target.closest("tr[data-holding-key]");
+    if (tr) {
+      const [acctId, instId] = tr.dataset.holdingKey.split(":");
+      openHoldingDrawer(acctId, instId);
+    }
+    return;
+  }
+  if (target.id === "toggle-all-holdings") {
+    showAllHoldings = !showAllHoldings;
+    render();
+    $("#toggle-all-holdings")?.focus();
+    return;
+  }
+  if (target.dataset.holdingOpen) {
+    const [acctId, instId] = target.dataset.holdingOpen.split(":");
+    openHoldingDrawer(acctId, instId);
+    return;
+  }
+  if (target.dataset.jumpRoute) {
+    location.hash = `#${target.dataset.jumpRoute}`;
+    return;
+  }
   if ("syncAll" in target.dataset) { runSyncAll({ silent: false }); return; }
   if ("syncTrades" in target.dataset) { runSyncTrades(); return; }
   if ("syncDividends" in target.dataset) { runSyncDividends(); return; }
@@ -2426,8 +2565,15 @@ content.addEventListener("click", e => {
   }
   if (target.dataset.delete) {
     const [kind, id] = target.dataset.delete.split(":");
+    const storeKey = kind === "cash-accounts" ? "cashAccounts" : kind;
+    const prevRow = structuredClone((data[storeKey] || []).find(r => r.id === Number(id)));
     const itemLabel = kind === "trades" ? "거래" : kind === "dividends" ? "배당" : "계좌 · 예적금";
-    confirmAction(`이 ${itemLabel}를 삭제할까요?`, "삭제하면 관련 집계가 다시 계산됩니다. 이 작업은 취소할 수 없습니다.", "삭제", () => api(`${kind}/${id}`, { method: "DELETE" }));
+    const restoreBody = prevRow ? (() => {
+      if (kind === "trades") return { accountId: prevRow.accountId, instrumentId: prevRow.instrumentId, date: prevRow.date, side: prevRow.side, quantity: prevRow.quantity, price: prevRow.price, fee: prevRow.fee, fxRate: prevRow.fxRate };
+      if (kind === "dividends") return { accountId: prevRow.accountId, instrumentId: prevRow.instrumentId, date: prevRow.date, gross: prevRow.gross, tax: prevRow.tax, fxRate: prevRow.fxRate };
+      return { institution: prevRow.institution, name: prevRow.name, category: prevRow.category, currency: prevRow.currency, principal: prevRow.principal, rate: prevRow.rate, interestType: prevRow.interestType, taxType: prevRow.taxType, startDate: prevRow.startDate, maturityDate: prevRow.maturityDate, paymentDay: prevRow.paymentDay, memo: prevRow.memo };
+    })() : null;
+    confirmAction(`이 ${itemLabel}를 삭제할까요?`, "삭제하면 관련 집계가 다시 계산됩니다.", "삭제", () => api(`${kind}/${id}`, { method: "DELETE" }), restoreBody ? () => api(kind, { method: "POST", body: JSON.stringify(restoreBody) }) : null);
   }
   if (target.dataset.range) { range = target.dataset.range; render(); $(`[data-range="${range}"]`).focus(); }
   if (target.dataset.trendMetric) { trendMobileMetric = target.dataset.trendMetric; render(); $(`[data-trend-metric="${trendMobileMetric}"]`).focus(); }
@@ -2612,8 +2758,18 @@ function openCashEditor(id) {
     for (const control of form.elements) control.disabled = true;
     editor.dataset.busy = "true"; button.textContent = "저장 중"; form.querySelector("#form-error").textContent = "";
     try {
+      const beforeIds = new Set((data.cashAccounts || []).map(r => r.id));
+      const prevRow = row ? structuredClone(row) : null;
       await api(`cash-accounts${id ? `/${id}` : ""}`, { method: id ? "PUT" : "POST", body: JSON.stringify(values) });
-      editor.close(); await load(); announce("계좌 · 예적금 정보를 저장하고 집계를 갱신했습니다.");
+      editor.close(); await load();
+      let onUndo = null;
+      if (id && prevRow) {
+        onUndo = () => api(`cash-accounts/${id}`, { method: "PUT", body: JSON.stringify({ institution: prevRow.institution, name: prevRow.name, category: prevRow.category, currency: prevRow.currency, principal: prevRow.principal, rate: prevRow.rate, interestType: prevRow.interestType, taxType: prevRow.taxType, startDate: prevRow.startDate, maturityDate: prevRow.maturityDate, paymentDay: prevRow.paymentDay, memo: prevRow.memo }) });
+      } else if (!id) {
+        const created = (data.cashAccounts || []).find(r => !beforeIds.has(r.id));
+        if (created) onUndo = () => api(`cash-accounts/${created.id}`, { method: "DELETE" });
+      }
+      announce("계좌 · 예적금 정보를 저장하고 집계를 갱신했습니다.", { onUndo });
     } catch (err) {
       form.querySelector("#form-error").textContent = err.message;
     } finally {
@@ -2624,10 +2780,12 @@ function openCashEditor(id) {
 }
 
 /* Record Editor Dialog */
-function openEditor(kind, id) {
+function openEditor(kind, id, preset = null) {
   const row = id ? data[kind].find(r => r.id === id) : null;
+  const presetAcctId = row?.accountId ?? (preset?.accountId ? Number(preset.accountId) : null);
+  const presetInstId = row?.instrumentId ?? (preset?.instrumentId ? Number(preset.instrumentId) : null);
   const trade = kind === "trades", title = `${trade ? "거래" : "배당"} ${id ? "수정" : "추가"}`;
-  const defaultInstrument = row ? instrument(row.instrumentId) : data.instruments[0];
+  const defaultInstrument = presetInstId ? instrument(presetInstId) : (row ? instrument(row.instrumentId) : data.instruments[0]);
   const defaultPrice = defaultInstrument ? (data.holdings.find(h => h.instrumentId === defaultInstrument.id)?.currentPrice || 1) : 1;
   const defaultFx = defaultInstrument?.currency === "KRW" ? 1 : (data.fxRates.find(f => f.currency === defaultInstrument?.currency)?.rate || 1);
   const field = (name, label, type = "number", value = "", extra = "") =>
@@ -2635,8 +2793,8 @@ function openEditor(kind, id) {
   editor.innerHTML = `<form id="edit-form">
     <div class="dialog-head"><h2 id="dialog-title">${title}</h2><button type="button" class="button quiet" data-close aria-label="닫기" title="닫기">${icon("close")}</button></div>
     <div class="form-grid">
-      <div class="field full"><label for="edit-accountId">계좌</label><select id="edit-accountId" name="accountId">${data.accounts.map(a => `<option value="${a.id}"${row?.accountId === a.id ? " selected" : ""}>${html(a.broker)} · ${html(a.name)}</option>`).join("")}</select></div>
-      <div class="field full"><label for="edit-instrumentId">종목</label><select id="edit-instrumentId" name="instrumentId">${data.instruments.map(i => `<option value="${i.id}"${row?.instrumentId === i.id ? " selected" : ""}>${html(i.name)} · ${i.symbol} (${i.currency})</option>`).join("")}</select></div>
+      <div class="field full"><label for="edit-accountId">계좌</label><select id="edit-accountId" name="accountId">${data.accounts.map(a => `<option value="${a.id}"${presetAcctId === a.id ? " selected" : ""}>${html(a.broker)} · ${html(a.name)}</option>`).join("")}</select></div>
+      <div class="field full"><label for="edit-instrumentId">종목</label><select id="edit-instrumentId" name="instrumentId">${data.instruments.map(i => `<option value="${i.id}"${(presetInstId ?? defaultInstrument?.id) === i.id ? " selected" : ""}>${html(i.name)} · ${i.symbol} (${i.currency})</option>`).join("")}</select></div>
       ${field("date", trade ? "거래일" : "지급일", "date", data.asOf, `min="2020-12-01" max="${data.asOf}"`)}
       ${trade
         ? `<div class="field"><label for="edit-side">구분</label><select id="edit-side" name="side"><option value="buy"${row?.side === "buy" ? " selected" : ""}>매수</option><option value="sell"${row?.side === "sell" ? " selected" : ""}>매도</option></select></div>
@@ -2665,8 +2823,18 @@ function openEditor(kind, id) {
     for (const control of form.elements) control.disabled = true;
     editor.dataset.busy = "true"; button.textContent = "저장 중"; form.querySelector("#form-error").textContent = "";
     try {
+      const beforeIds = new Set((data[kind] || []).map(r => r.id));
+      const prevRow = row ? structuredClone(row) : null;
       await api(`${kind}${id ? `/${id}` : ""}`, { method: id ? "PUT" : "POST", body: JSON.stringify(values) });
-      editor.close(); await load(); announce("기록을 저장하고 집계를 갱신했습니다.");
+      editor.close(); await load();
+      let onUndo = null;
+      if (id && prevRow) {
+        onUndo = () => api(`${kind}/${id}`, { method: "PUT", body: JSON.stringify(prevRow) });
+      } else if (!id) {
+        const created = (data[kind] || []).find(r => !beforeIds.has(r.id));
+        if (created) onUndo = () => api(`${kind}/${created.id}`, { method: "DELETE" });
+      }
+      announce("기록을 저장하고 집계를 갱신했습니다.", { onUndo });
     } catch (err) {
       form.querySelector("#form-error").textContent = err.message;
     } finally {
@@ -2680,7 +2848,7 @@ editor.addEventListener("cancel", e => { if (editor.dataset.busy) e.preventDefau
 editor.addEventListener("close", () => editor.classList.remove("wide"));
 editor.addEventListener("click", e => { if (e.target.closest("[data-close]") && !editor.dataset.busy) editor.close(); });
 
-function confirmAction(title, description, label, action) {
+function confirmAction(title, description, label, action, onUndo = null) {
   editor.innerHTML = `<form id="confirm-form">
     <h2 id="dialog-title">${title}</h2>
     <p class="dialog-note">${description}</p>
@@ -2695,7 +2863,7 @@ function confirmAction(title, description, label, action) {
     if (b.disabled) return;
     b.disabled = true; editor.dataset.busy = "true"; editor.querySelector("[data-close]").disabled = true;
     try {
-      await action(); editor.close(); await load(); announce("변경 내용을 반영했습니다.");
+      await action(); editor.close(); await load(); announce("변경 내용을 반영했습니다.", { onUndo });
     } catch (err) {
       $("#form-error").textContent = err.message;
     } finally {
@@ -2703,6 +2871,21 @@ function confirmAction(title, description, label, action) {
     }
   };
 }
+
+$("#open-more-sheet")?.addEventListener("click", openMoreSheet);
+$("#drawer-backdrop")?.addEventListener("click", closeHoldingDrawer);
+$("#holding-drawer")?.addEventListener("click", e => {
+  if (e.target.closest("#close-holding-drawer")) { closeHoldingDrawer(); return; }
+  const addBtn = e.target.closest("#drawer-add-trade");
+  if (addBtn) {
+    const preset = { accountId: addBtn.dataset.accountId, instrumentId: addBtn.dataset.instrumentId };
+    closeHoldingDrawer();
+    openEditor("trades", null, preset);
+  }
+});
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape" && !$("#holding-drawer")?.hidden) closeHoldingDrawer();
+});
 
 let chartWidth = innerWidth;
 window.addEventListener("resize", () => {
